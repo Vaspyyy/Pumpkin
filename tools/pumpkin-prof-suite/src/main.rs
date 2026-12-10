@@ -1562,10 +1562,21 @@ fn run_micro_benchmarks() -> Vec<MicroBenchResult> {
     results
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads((cpus / 4).clamp(2, 4))
+        .max_blocking_threads(16)
+        .thread_name("Tokio-IO")
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main(cpus))
+}
+
+async fn async_main(cpus: usize) -> Result<(), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads((cpus / 8).clamp(2, 4))
         .thread_name(|i| format!("Rayon-Worker-{i}"))
         .build_global();
 

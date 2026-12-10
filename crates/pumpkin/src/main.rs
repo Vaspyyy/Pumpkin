@@ -50,30 +50,54 @@ fn warn_unknown_startup_arg(arg: &str) {
     eprintln!("Warning: ignoring unknown startup argument {arg:?}");
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "runtime construction errors occur before logging is initialized"
+)]
+fn build_tokio_runtime() -> tokio::runtime::Runtime {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let workers = (cpus / 4).clamp(2, 4);
+    match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
+        .thread_name("Tokio-IO")
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("Fatal: failed to build Tokio runtime: {err}");
+            exit(1);
+        }
+    }
+}
+
 // WARNING: All rayon calls from the tokio runtime must be non-blocking! This includes things
 // like `par_iter`. These should be spawned in the the rayon pool and then passed to the tokio
 // runtime with a channel! See `Level::fetch_chunks` as an example!
-#[tokio::main]
-async fn main() {
+fn main() {
     let command = match parse_startup_command(std::env::args().skip(1), warn_unknown_startup_arg) {
         Ok(command) => command,
         Err(error) => error.exit(),
     };
 
-    initialize_runtime();
-    if let Err(err) = setup_sighandler() {
-        tracing::error!("Unable to setup signal handlers: {err}");
-    }
+    let rt = build_tokio_runtime();
+    rt.block_on(async move {
+        initialize_runtime();
+        if let Err(err) = setup_sighandler() {
+            tracing::error!("Unable to setup signal handlers: {err}");
+        }
 
-    match command {
-        StartupCommand::DedicatedServer(options) => dedicated_server::run(options).await,
-        StartupCommand::GameTestServer(options) => {
-            if let Err(error) = game_test_server::run(options).await {
-                tracing::error!("{error}");
-                exit(1);
+        match command {
+            StartupCommand::DedicatedServer(options) => dedicated_server::run(options).await,
+            StartupCommand::GameTestServer(options) => {
+                if let Err(error) = game_test_server::run(options).await {
+                    tracing::error!("{error}");
+                    exit(1);
+                }
             }
         }
-    }
+    });
 }
 
 fn initialize_runtime() {
@@ -83,10 +107,11 @@ fn initialize_runtime() {
     // wasmtime-wasi-http/rtc already force) before any client can be constructed.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // Initialize global Rayon thread pool bounded to physical-core scale to prevent oversubscription
+    // Keep global Rayon pool small: synchronous simulation runs on SHARED_SIMULATION_POOL
+    // and background chunkgen/compute runs on SHARED_GENERATION_POOL.
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads((cpus / 2).clamp(2, 8))
+        .num_threads((cpus / 8).clamp(2, 4))
         .thread_name(|i| format!("Rayon-Worker-{i}"))
         .build_global();
 

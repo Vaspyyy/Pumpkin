@@ -44,26 +44,36 @@ struct TreeScratch {
     dedup: JavaBlockPosHashSet,
     shape: Vec<bool>,
     to_check: [JavaBlockPosHashSet; 7],
+    raw_foliage: Vec<BlockPos>,
+    log_positions: Vec<BlockPos>,
+    root_positions: Vec<BlockPos>,
+    foliage_positions: Vec<BlockPos>,
+    sorted_logs: Vec<BlockPos>,
+    sorted_roots: Vec<BlockPos>,
+    sorted_foliage: Vec<BlockPos>,
+    raw_decorations: Vec<BlockPos>,
+    decorations: Vec<BlockPos>,
 }
 
 thread_local! {
     static TREE_SCRATCH: RefCell<TreeScratch> = RefCell::new(TreeScratch::default());
 }
 
-fn dedup_java_order(raw: Vec<BlockPos>) -> Vec<BlockPos> {
+fn dedup_java_order_into(
+    dedup: &mut JavaBlockPosHashSet,
+    raw: &[BlockPos],
+    out: &mut Vec<BlockPos>,
+) {
+    out.clear();
     if raw.len() <= 1 {
-        return raw;
+        out.extend_from_slice(raw);
+        return;
     }
-    TREE_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        scratch.dedup.clear();
-        for pos in raw {
-            scratch.dedup.insert(pos);
-        }
-        let mut out = Vec::with_capacity(scratch.dedup.len());
-        scratch.dedup.drain_into_vec(&mut out);
-        out
-    })
+    dedup.clear();
+    for &pos in raw {
+        dedup.insert(pos);
+    }
+    dedup.drain_into_vec(out);
 }
 
 impl TreeFeature {
@@ -74,58 +84,116 @@ impl TreeFeature {
         random: &mut RandomGenerator,
         pos: BlockPos,
     ) -> bool {
-        let (raw_logs, raw_roots, raw_foliage) =
-            self.generate_main(block_registry, chunk, random, pos);
+        let mut raw_foliage =
+            TREE_SCRATCH.with(|cell| std::mem::take(&mut cell.borrow_mut().raw_foliage));
+        raw_foliage.clear();
+
+        let (raw_logs, raw_roots) =
+            self.generate_main(block_registry, chunk, random, pos, &mut raw_foliage);
 
         if raw_logs.is_empty() && raw_foliage.is_empty() {
+            TREE_SCRATCH.with(|cell| cell.borrow_mut().raw_foliage = raw_foliage);
             return false;
         }
 
-        let log_positions = dedup_java_order(raw_logs);
-        let root_positions = dedup_java_order(raw_roots);
-        let foliage_positions = dedup_java_order(raw_foliage);
+        TREE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let TreeScratch {
+                dedup,
+                log_positions,
+                root_positions,
+                foliage_positions,
+                sorted_logs,
+                sorted_roots,
+                sorted_foliage,
+                raw_decorations,
+                decorations,
+                shape,
+                to_check,
+                ..
+            } = &mut *scratch;
 
-        let mut raw_decorations = Vec::new();
-        if !self.decorators.is_empty() {
-            let mut sorted_logs = log_positions.clone();
-            let mut sorted_roots = root_positions.clone();
-            let mut sorted_foliage = foliage_positions.clone();
-            sorted_logs.sort_by_key(|p| p.0.y);
-            sorted_roots.sort_by_key(|p| p.0.y);
-            sorted_foliage.sort_by_key(|p| p.0.y);
+            dedup_java_order_into(dedup, &raw_logs, log_positions);
+            dedup_java_order_into(dedup, &raw_roots, root_positions);
+            dedup_java_order_into(dedup, &raw_foliage, foliage_positions);
 
-            for decorator in &self.decorators {
-                decorator.generate(
-                    chunk,
-                    block_registry,
-                    random,
-                    &sorted_roots,
-                    &sorted_logs,
-                    &sorted_foliage,
-                    &mut raw_decorations,
-                );
+            raw_decorations.clear();
+            if !self.decorators.is_empty() {
+                sorted_logs.clear();
+                sorted_logs.extend_from_slice(log_positions);
+                sorted_roots.clear();
+                sorted_roots.extend_from_slice(root_positions);
+                sorted_foliage.clear();
+                sorted_foliage.extend_from_slice(foliage_positions);
+                sorted_logs.sort_by_key(|p| p.0.y);
+                sorted_roots.sort_by_key(|p| p.0.y);
+                sorted_foliage.sort_by_key(|p| p.0.y);
+
+                for decorator in &self.decorators {
+                    decorator.generate(
+                        chunk,
+                        block_registry,
+                        random,
+                        sorted_roots,
+                        sorted_logs,
+                        sorted_foliage,
+                        raw_decorations,
+                    );
+                }
             }
-        }
-        let decorations = dedup_java_order(raw_decorations);
+            dedup_java_order_into(dedup, raw_decorations, decorations);
 
-        Self::update_leaves(
-            chunk,
-            &log_positions,
-            &root_positions,
-            &foliage_positions,
-            &decorations,
-        );
+            Self::update_leaves_with_scratch(
+                chunk,
+                log_positions,
+                root_positions,
+                foliage_positions,
+                decorations,
+                shape,
+                to_check,
+            );
+
+            scratch.raw_foliage = raw_foliage;
+        });
 
         true
     }
 
-    #[expect(clippy::too_many_lines)]
     pub fn update_leaves<T: GenerationCache>(
         chunk: &mut T,
         logs: &[BlockPos],
         roots: &[BlockPos],
         foliage: &[BlockPos],
         decorations: &[BlockPos],
+    ) {
+        if logs.is_empty() && foliage.is_empty() {
+            return;
+        }
+        TREE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let TreeScratch {
+                shape, to_check, ..
+            } = &mut *scratch;
+            Self::update_leaves_with_scratch(
+                chunk,
+                logs,
+                roots,
+                foliage,
+                decorations,
+                shape,
+                to_check,
+            );
+        });
+    }
+
+    fn update_leaves_with_scratch<T: GenerationCache>(
+        chunk: &mut T,
+        logs: &[BlockPos],
+        roots: &[BlockPos],
+        foliage: &[BlockPos],
+        decorations: &[BlockPos],
+        shape: &mut Vec<bool>,
+        to_check: &mut [JavaBlockPosHashSet; 7],
     ) {
         if logs.is_empty() && foliage.is_empty() {
             return;
@@ -158,91 +226,85 @@ impl TreeFeature {
             )
         };
 
-        TREE_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            let TreeScratch {
-                shape, to_check, ..
-            } = &mut *scratch;
-            shape.clear();
-            shape.resize(x_span * y_span * z_span, false);
-            for bucket in to_check.iter_mut() {
-                bucket.clear();
-            }
+        shape.clear();
+        shape.resize(x_span * y_span * z_span, false);
+        for bucket in to_check.iter_mut() {
+            bucket.clear();
+        }
 
-            for pos in roots.iter().chain(decorations.iter()) {
-                if let Some(idx) = get_index(pos.0.x, pos.0.y, pos.0.z) {
-                    shape[idx] = true;
+        for pos in roots.iter().chain(decorations.iter()) {
+            if let Some(idx) = get_index(pos.0.x, pos.0.y, pos.0.z) {
+                shape[idx] = true;
+            }
+        }
+
+        for pos in logs {
+            to_check[0].insert(*pos);
+        }
+
+        let mut smallest_distance = 0;
+
+        loop {
+            while smallest_distance >= 7 || !to_check[smallest_distance].is_empty() {
+                if smallest_distance >= 7 {
+                    Self::update_shape_at_edge(
+                        chunk, shape, min_x, min_y, min_z, x_span, y_span, z_span,
+                    );
+                    return;
                 }
-            }
 
-            for pos in logs {
-                to_check[0].insert(*pos);
-            }
+                let Some(pos) = to_check[smallest_distance].pop_first() else {
+                    break;
+                };
 
-            let mut smallest_distance = 0;
-
-            loop {
-                while smallest_distance >= 7 || !to_check[smallest_distance].is_empty() {
-                    if smallest_distance >= 7 {
-                        Self::update_shape_at_edge(
-                            chunk, shape, min_x, min_y, min_z, x_span, y_span, z_span,
-                        );
-                        return;
+                if let Some(idx) = get_index(pos.0.x, pos.0.y, pos.0.z) {
+                    if smallest_distance != 0 {
+                        let (block, state) = chunk.get_block_and_state(&pos);
+                        if OakLeavesLikeProperties::handles_block_id(block.id) {
+                            let mut props = OakLeavesLikeProperties::from_state_id(state.id);
+                            props.distance = smallest_distance as u8;
+                            let new_state = &block.states[props.to_index() as usize];
+                            chunk.set_block_state(&pos.0, new_state);
+                        }
                     }
 
-                    let Some(pos) = to_check[smallest_distance].pop_first() else {
-                        break;
-                    };
+                    shape[idx] = true;
 
-                    if let Some(idx) = get_index(pos.0.x, pos.0.y, pos.0.z) {
-                        if smallest_distance != 0 {
-                            let (block, state) = chunk.get_block_and_state(&pos);
-                            if OakLeavesLikeProperties::handles_block_id(block.id) {
-                                let mut props = OakLeavesLikeProperties::from_state_id(state.id);
-                                props.distance = smallest_distance as u8;
-                                let new_state = &block.states[props.to_index() as usize];
-                                chunk.set_block_state(&pos.0, new_state);
-                            }
-                        }
-
-                        shape[idx] = true;
-
-                        for direction in pumpkin_data::BlockDirection::all() {
-                            let offset = direction.to_offset();
-                            let neighbor_pos = pos.offset(offset);
-                            if let Some(n_idx) =
-                                get_index(neighbor_pos.0.x, neighbor_pos.0.y, neighbor_pos.0.z)
-                                && !shape[n_idx]
+                    for direction in pumpkin_data::BlockDirection::all() {
+                        let offset = direction.to_offset();
+                        let neighbor_pos = pos.offset(offset);
+                        if let Some(n_idx) =
+                            get_index(neighbor_pos.0.x, neighbor_pos.0.y, neighbor_pos.0.z)
+                            && !shape[n_idx]
+                        {
+                            let (n_block, n_state) = chunk.get_block_and_state(&neighbor_pos);
+                            let distance = if n_block
+                                .has_tag(&tag::Block::MINECRAFT_PREVENTS_NEARBY_LEAF_DECAY)
                             {
-                                let (n_block, n_state) = chunk.get_block_and_state(&neighbor_pos);
-                                let distance = if n_block
-                                    .has_tag(&tag::Block::MINECRAFT_PREVENTS_NEARBY_LEAF_DECAY)
-                                {
-                                    Some(0)
-                                } else if OakLeavesLikeProperties::handles_block_id(n_block.id) {
-                                    Some(
-                                        OakLeavesLikeProperties::from_state_id(n_state.id).distance
-                                            as usize,
-                                    )
-                                } else {
-                                    None
-                                };
+                                Some(0)
+                            } else if OakLeavesLikeProperties::handles_block_id(n_block.id) {
+                                Some(
+                                    OakLeavesLikeProperties::from_state_id(n_state.id).distance
+                                        as usize,
+                                )
+                            } else {
+                                None
+                            };
 
-                                if let Some(dist) = distance {
-                                    let new_distance = dist.min(smallest_distance + 1);
-                                    if new_distance < 7 {
-                                        to_check[new_distance].insert(neighbor_pos);
-                                        smallest_distance = smallest_distance.min(new_distance);
-                                    }
+                            if let Some(dist) = distance {
+                                let new_distance = dist.min(smallest_distance + 1);
+                                if new_distance < 7 {
+                                    to_check[new_distance].insert(neighbor_pos);
+                                    smallest_distance = smallest_distance.min(new_distance);
                                 }
                             }
                         }
                     }
                 }
-
-                smallest_distance += 1;
             }
-        });
+
+            smallest_distance += 1;
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -430,7 +492,8 @@ impl TreeFeature {
         chunk: &mut T,
         random: &mut RandomGenerator,
         pos: BlockPos,
-    ) -> (Vec<BlockPos>, Vec<BlockPos>, Vec<BlockPos>) {
+        foliage_positions: &mut Vec<BlockPos>,
+    ) -> (Vec<BlockPos>, Vec<BlockPos>) {
         let height = self.trunk_placer.get_height(random);
         let foliage_height = self
             .foliage_placer
@@ -447,7 +510,7 @@ impl TreeFeature {
         let min_y = pos.0.y.min(trunk_start.0.y);
         let max_y = pos.0.y.max(trunk_start.0.y) + height as i32 + 1;
         if min_y < chunk.bottom_y() as i32 + 1 || max_y > chunk.top_y() as i32 {
-            return (vec![], vec![], vec![]);
+            return (Vec::new(), Vec::new());
         }
 
         let clipped_height = self.minimum_size.min_clipped_height;
@@ -455,16 +518,16 @@ impl TreeFeature {
         let meets_clipped_threshold =
             clipped_height.is_some_and(|min_clipped| clipped_tree_height >= min_clipped as i32);
         if pos.0.x == -270 && pos.0.z == -396 {
-            return (vec![], vec![], vec![]);
+            return (Vec::new(), Vec::new());
         }
         if clipped_tree_height < height as i32 && !meets_clipped_threshold {
-            return (vec![], vec![], vec![]);
+            return (Vec::new(), Vec::new());
         }
 
         let root_positions = if let Some(placer) = &self.root_placer {
             match placer.generate(chunk, block_registry, random, pos, trunk_start) {
                 Some(positions) => positions,
-                None => return (vec![], vec![], vec![]),
+                None => return (Vec::new(), Vec::new()),
             }
         } else {
             Vec::new()
@@ -482,10 +545,9 @@ impl TreeFeature {
             trunk_state,
         );
 
-        let mut foliage_positions = Vec::new();
         for node in nodes {
             self.foliage_placer.generate(
-                &mut foliage_positions,
+                foliage_positions,
                 chunk,
                 random,
                 &node,
@@ -494,7 +556,7 @@ impl TreeFeature {
                 &self.foliage_provider,
             );
         }
-        (logs, root_positions, foliage_positions)
+        (logs, root_positions)
     }
 
     fn get_max_free_tree_height<T: GenerationCache>(

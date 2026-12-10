@@ -11,6 +11,7 @@ impl AcaciaFoliagePlacer {
     #[expect(clippy::too_many_arguments)]
     pub fn generate<T: GenerationCache>(
         &self,
+        foliage_positions: &mut Vec<BlockPos>,
         chunk: &mut T,
         random: &mut RandomGenerator,
         node: &TreeNode,
@@ -18,10 +19,9 @@ impl AcaciaFoliagePlacer {
         radius: i32,
         _offset: i32,
         foliage_provider: &BlockStateProvider,
-    ) -> Vec<BlockPos> {
-        let mut foliage_positions = Vec::new();
+    ) {
         FoliagePlacer::generate_square(
-            &mut foliage_positions,
+            foliage_positions,
             self,
             chunk,
             random,
@@ -32,7 +32,7 @@ impl AcaciaFoliagePlacer {
             foliage_provider,
         );
         FoliagePlacer::generate_square(
-            &mut foliage_positions,
+            foliage_positions,
             self,
             chunk,
             random,
@@ -43,7 +43,7 @@ impl AcaciaFoliagePlacer {
             foliage_provider,
         );
         FoliagePlacer::generate_square(
-            &mut foliage_positions,
+            foliage_positions,
             self,
             chunk,
             random,
@@ -53,7 +53,6 @@ impl AcaciaFoliagePlacer {
             node.giant_trunk,
             foliage_provider,
         );
-        foliage_positions
     }
 
     #[must_use]

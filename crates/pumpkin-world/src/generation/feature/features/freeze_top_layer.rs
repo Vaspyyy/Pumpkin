@@ -87,9 +87,9 @@ fn is_top_face_full(state: &BlockState) -> bool {
     if state.is_full_cube() {
         return true;
     }
-    let mut boxes = Vec::new();
-    let mut xs = vec![0.0, 1.0];
-    let mut zs = vec![0.0, 1.0];
+    let mut boxes = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 8];
+    let mut box_len = 0usize;
+    let mut overflow_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
     for shape in state.get_block_collision_shapes() {
         if shape.max.y < 1.0 {
             continue;
@@ -97,15 +97,41 @@ fn is_top_face_full(state: &BlockState) -> bool {
         let (x0, x1) = (shape.min.x.max(0.0), shape.max.x.min(1.0));
         let (z0, z1) = (shape.min.z.max(0.0), shape.max.z.min(1.0));
         if x0 < x1 && z0 < z1 {
-            xs.push(x0);
-            xs.push(x1);
-            zs.push(z0);
-            zs.push(z1);
-            boxes.push((x0, x1, z0, z1));
+            if x0 <= 0.0 && x1 >= 1.0 && z0 <= 0.0 && z1 >= 1.0 {
+                return true;
+            }
+            if box_len < boxes.len() {
+                boxes[box_len] = (x0, x1, z0, z1);
+                box_len += 1;
+            } else {
+                if overflow_boxes.is_empty() {
+                    overflow_boxes.extend_from_slice(&boxes);
+                }
+                overflow_boxes.push((x0, x1, z0, z1));
+            }
         }
     }
-    if boxes.is_empty() {
+    if box_len == 0 {
         return false;
+    }
+    // A single partial box cannot cover [0, 1] x [0, 1] (full-cover already returned `true` above).
+    if box_len == 1 {
+        return false;
+    }
+    let slice: &[(f64, f64, f64, f64)] = if overflow_boxes.is_empty() {
+        &boxes[..box_len]
+    } else {
+        &overflow_boxes
+    };
+    let mut xs = Vec::with_capacity(slice.len() * 2 + 2);
+    let mut zs = Vec::with_capacity(slice.len() * 2 + 2);
+    xs.extend_from_slice(&[0.0, 1.0]);
+    zs.extend_from_slice(&[0.0, 1.0]);
+    for &(x0, x1, z0, z1) in slice {
+        xs.push(x0);
+        xs.push(x1);
+        zs.push(z0);
+        zs.push(z1);
     }
     xs.sort_by(f64::total_cmp);
     zs.sort_by(f64::total_cmp);
@@ -113,7 +139,7 @@ fn is_top_face_full(state: &BlockState) -> bool {
     zs.dedup();
     xs.windows(2).all(|xw| {
         zs.windows(2).all(|zw| {
-            boxes
+            slice
                 .iter()
                 .any(|&(x0, x1, z0, z1)| x0 <= xw[0] && xw[1] <= x1 && z0 <= zw[0] && zw[1] <= z1)
         })

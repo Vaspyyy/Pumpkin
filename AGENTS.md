@@ -13,7 +13,7 @@ This repository is a **personal high-performance fork of Pumpkin**, NOT targetin
 - **Measure everything:** Use the built-in profiler crate (`crates/pumpkin-profiler/`) and the 9-scenario benchmark + micro-benchmark harness (`tools/pumpkin-prof-suite/`). Historical A/B logs and architecture notes live in `PERFORMANCE_OVERHAUL_CHECKLIST.md`.
   - Fast A/B profiling build: `cargo build --profile prof-fast -p pumpkin-prof-suite`
   - Run suite: `./target/prof-fast/pumpkin-prof-suite --out <dir>`
-  - Production server build for this PC: `RUSTFLAGS="-C target-cpu=native" cargo build --release -p pumpkin`
+  - Production server build for this PC: `RUSTFLAGS="-C target-cpu=native" cargo build --profile release-native -p pumpkin`
   - Built-in GameTests: `cargo run --bin pumpkin -- --tests "pumpkin:redstone_*"` (always run from a scratch directory so world files stay out of the repo)
 
 ### Diverged Engine Subsystems (~3% of repo; keep ours during merges)

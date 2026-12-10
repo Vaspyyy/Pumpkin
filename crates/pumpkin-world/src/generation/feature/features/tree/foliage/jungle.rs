@@ -16,6 +16,7 @@ impl JungleFoliagePlacer {
     #[expect(clippy::too_many_arguments)]
     pub fn generate<T: GenerationCache>(
         &self,
+        foliage_positions: &mut Vec<BlockPos>,
         chunk: &mut T,
         random: &mut RandomGenerator,
         node: &TreeNode,
@@ -23,8 +24,7 @@ impl JungleFoliagePlacer {
         radius: i32,
         offset: i32,
         foliage_provider: &BlockStateProvider,
-    ) -> Vec<BlockPos> {
-        let mut foliage_positions = Vec::new();
+    ) {
         let height = if node.giant_trunk {
             foliage_height
         } else {
@@ -33,7 +33,7 @@ impl JungleFoliagePlacer {
         for y in (offset - height..=offset).rev() {
             let radius = radius + node.foliage_radius + 1 - y;
             FoliagePlacer::generate_square(
-                &mut foliage_positions,
+                foliage_positions,
                 self,
                 chunk,
                 random,
@@ -44,7 +44,6 @@ impl JungleFoliagePlacer {
                 foliage_provider,
             );
         }
-        foliage_positions
     }
     #[must_use]
     pub const fn get_random_height(&self) -> i32 {

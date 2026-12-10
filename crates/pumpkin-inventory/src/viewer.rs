@@ -33,4 +33,9 @@ impl ViewerCountTracker {
     pub fn get_viewer_count(&self) -> u16 {
         self.current.load(Ordering::Relaxed)
     }
+
+    /// Returns `true` if the viewer count has changed since the last tick update.
+    pub fn has_pending_update(&self) -> bool {
+        self.current.load(Ordering::Relaxed) != self.old.load(Ordering::Relaxed)
+    }
 }

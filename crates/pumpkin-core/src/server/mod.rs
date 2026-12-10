@@ -198,18 +198,6 @@ static SHARED_SIMULATION_POOL: std::sync::LazyLock<Result<Arc<rayon::ThreadPool>
             .map_err(|e| e.to_string())
     });
 
-static SHARED_COMPUTE_POOL: std::sync::LazyLock<Result<Arc<rayon::ThreadPool>, String>> =
-    std::sync::LazyLock::new(|| {
-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let compute_threads = (cpus / 4).clamp(2, 4);
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(compute_threads)
-            .thread_name(|i| format!("Compute-{i}"))
-            .build()
-            .map(Arc::new)
-            .map_err(|e| e.to_string())
-    });
-
 impl Server {
     #[expect(clippy::too_many_lines)]
     pub async fn new(
@@ -356,10 +344,7 @@ impl Server {
             .as_ref()
             .map(Arc::clone)
             .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e.clone())))?;
-        let compute_pool = SHARED_COMPUTE_POOL
-            .as_ref()
-            .map(Arc::clone)
-            .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e.clone())))?;
+        let compute_pool = pumpkin_world::chunk_system::shared_generation_pool();
 
         let server = Self {
             basic_config,

@@ -331,17 +331,59 @@ flowchart LR
 
 ---
 
-## Grand End-to-End Scorecard (Baseline `d2e008c16` → Phase 5 Complete)
+## Phase 6 — Thread-Pool Consolidation, Hopper/BE Fast Path & Worldgen Feature Allocation Diet
 
-| Metric (All 9 Scenarios Summed) | Baseline | Phase 5 Complete | Total Improvement |
-| :--- | ---: | ---: | ---: |
-| **Summed 9-Scenario Wall Time** | 20,288.5 ms *(30s suite)* | **5,628.4 ms** *(10s suite)* | **3.60× faster** (`-14.66s`) |
-| **Summed Heap Allocated** | 28,420.8 MiB (`27.8 GiB`) | **2,786.6 MiB** (`2.72 GiB`) | **10.20× less heap** (`-25.0 GiB`!) |
-| **Summed Allocation Count** | 338,228,785 allocs | **9,097,888 allocs** | **37.18× fewer allocs** (`-329.1M`!) |
-| **Peak Process RSS** | 3,823.8 MiB | **2,692.9 MiB** | **-1.10 GiB** (`-29.6%`) |
-| **3B 500 Mixed AI (Avg MSPT)** | 131.20 mspt (`100% >50ms`) | **19.41 mspt** (`18.6×` less heap) | **6.76× faster** (`68.9×` fewer allocs) |
-| **4 24 Bots + 300 Mobs (Avg MSPT)** | 30.54 mspt (`p95 41.14`) | **11.44 mspt** (`p95 20.91`) | **2.67× faster** (`5.48×` less heap) |
-| **5A 1,000 TNT + 250 Mobs (Avg MSPT)** | 18.26 mspt (`p95 66.13`) | **8.37 mspt** (`p95 35.94`) | **2.18× faster** (`3.09×` less heap) |
-| **5B 800 Hoppers + Redstone (Wall)** | 211.2 ms (`158.9k` dust calls) | **57.2 ms** (`20` dust calls) | **3.69× faster** (`7,944×` fewer dust calls) |
-| **1B Worldgen Throughput (121 ch)** | 219.4 chunks/s (`551.7 ms`) | **362.3 chunks/s** (`334.0 ms`) | **1.65× faster** (`5.33×` fewer allocs) |
-| **2 Chunk I/O + Net Encode (Wall)** | 48.6 ms (`176.2k` allocs) | **26.0 ms** (`15.8k` allocs) | **1.87× faster** (`11.1×` fewer allocs) |
+- [x] **6.1 Thread-pool consolidation (`77 → 40` live OS threads on 16 cores; `3.22×` fewer involuntary context switches):**
+  - Bounded Tokio multi-thread runtime workers to `(cpus / 4).clamp(2, 4)` (`4` on 16 cores instead of `16`) and `max_blocking_threads(16)` in `crates/pumpkin/src/main.rs` and `tools/pumpkin-prof-suite/src/main.rs`.
+  - Bounded global Rayon pool to `(cpus / 8).clamp(2, 4)` (`2` threads) since `Server::tick` runs on `SHARED_SIMULATION_POOL` (`8` threads) and background compute/worldgen shares `SHARED_GENERATION_POOL` (`8` threads).
+  - Exported `pumpkin_world::chunk_system::shared_generation_pool()` and unified `Server::compute_pool` onto it (removing the separate 4-thread `SHARED_COMPUTE_POOL`).
+- [x] **6.2 Lithium-style Hopper, Block-Entity, Comparator & Random-Tick fast path:**
+  - `HopperBlockEntity::tick`: decrements `cooldown_time` first and returns immediately when `> 0` (skips 7/8 of chunk/block reads); removed redundant `world.get_block_entity(&self.position)` self-lookup.
+  - `HopperBlockEntity::suck_in_items`: single `world.get_block_and_state(pos_up)` lookup reused for both block-container and open-top item pickup; empty-entity-world short-circuit in `get_entity_container`, `suck_in_items`, and `EntityIndex::query_types`.
+  - Added single-lock `Inventory::is_full()` and `Inventory::try_merge_stack()` (implemented on `HopperBlockEntity`, `ChestBlockEntity` via `impl_inventory_for_chest!`, and `DoubleInventory`); single-lock Hopper→Hopper fast path in `add_item` and zero-clone `one_item` move in `eject_items`.
+  - Added `BlockEntity::needs_tick()` (`ChestBlockEntity` skips ticking when `!self.viewers.has_pending_update()` — `32,000 → 0` idle chest tick calls in Sc.5B); TLS-reused `TICK_BE_SCRATCH` buffers and serial BE tick below 1,024 active BEs (eliminating `16.69 ms` of Rayon `par_chunks(16)` barrier overhead).
+  - Interior-chunk single-lock fast path for `World::update_neighbour_for_output_signal` & `flush_comparator_updates` (`17 → 1` `DashMap` lookup + 1 `RwLock::read` per dirty interior hopper/chest).
+  - Fast vanilla-matching TLS LCG (`x = x * 3 + 1_013_904_223`) in `Level::get_tick_data`, cached `block_state_id` inside `RandomTickSample`, and zero-dispatch skip for empty scheduled tick slices.
+- [x] **6.3 Worldgen `features` allocation diet + `[profile.release-native]`:**
+  - Replaced `JavaBlockPosHashSet` `Vec<Vec<(i32, BlockPos)>>` (per-bucket heap `Vec`s truncated on every `clear()`) with a **flat intrusive singly-linked arena** (`head`/`tail` + contiguous `nodes` slab) preserving 100% OpenJDK `HashSet<BlockPos>` iteration & resize-split order with zero heap allocations on reuse.
+  - Extended `TreeFeature` `TreeScratch` TLS buffers (`raw_foliage`, `log_positions`, `root_positions`, `foliage_positions`, `sorted_*`, `raw_decorations`, `decorations`) and updated all 11 foliage placers to append directly into `&mut Vec<BlockPos>` (eliminating ~10+ `Vec` allocations per tree).
+  - Replaced `Vec<BlockDirection>` in `MultifaceGrowthFeature` (`glow_lichen`) with stack-allocated `DirBuf` (`[BlockDirection; 6]`), eliminating ~13 heap allocations per glow-lichen attempt.
+  - Added stack-allocated fast path for single-box/non-full blocks in `FreezeTopLayerFeature::is_top_face_full`.
+  - Added `[profile.release-native]` (`lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`) in `Cargo.toml` and documented the native Zen build command in `AGENTS.md`.
+
+- **Phase 6 Completed** (all 3 items `[x]` — **32/32 CHECKLIST ITEMS COMPLETE!**): All verification tests pass (`47/47` `pumpkin-inventory`, `37/37` `pumpkin-world::generation::feature`, `47/47` `pumpkin-world::generation::proto_chunk_test` worldgen parity, `18/18` `pumpkin-core` redstone + hopper/chest unit tests, and **all 5 real in-engine GameTest suites**: `*hopper*`, `redstone_*`, `*piston*`, `*observer*`, `*chest*`), `cargo fmt --check` clean, `cargo clippy --all-targets` = **0 errors, 0 warnings** across all 5 touched crates.
+
+| Scenario / Phase 6 Metric | Baseline | Phase 5 | Phase 6 | P5 → P6 | Base → P6 | Notes |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Summed 9-Scenario Allocs** | 338.23M | 9.10M | **4.93M** | **1.85× fewer** | **68.54× fewer** | `-4.17M` more allocs eliminated in Phase 6 |
+| **Summed 9-Scenario Heap** | 28,420.8 MiB | 2,786.6 MiB | **2,127.2 MiB** | **1.31× less** | **13.36× less** | `-659.4 MiB` more heap eliminated |
+| **Peak Live OS Threads** | 77+ | 77 | **40** | **1.93× fewer** | **1.93× fewer** | `1A`: `33 → 7`, `1B`: `62 → 31`, `4/5B`: `77 → 40` |
+| **Summed Involuntary Ctx Switches** | — | 253,539 | **78,832** | **3.22× fewer** | — | `3B`: `81.7k → 17.5k` (**4.68×**), `4`: `156.6k → 54.9k` (**2.85×**) |
+| **Sc.1B Worldgen Allocs / Heap** | 3,669k / 1,100 MiB | 689.0k / 265.1 MiB | **119.2k / 191.7 MiB** | **5.78× fewer** | **30.8× fewer** | `1A` allocs `37.9k → 21.5k` (`1.76×`); ctx switches `3.52×` fewer |
+| **Sc.4 24 Bots + 300 Mobs Wall / P95** | 2,949 ms / 41.14 mspt | 1,444 ms / 20.91 mspt | **1,370 ms / 18.38 mspt** | **1.05× / 1.14×** | **2.15× / 2.24×** | Allocs `3.23M → 1.48M` (**2.18×**), heap `1,127 → 781 MiB` (**1.44×**) |
+| **Sc.3B 500 Mixed AI P95 / Allocs** | 167.1 mspt / 310.5M | 32.07 mspt / 4.51M | **28.67 mspt / 2.69M** | **1.12× / 1.67×** | **5.83× / 115×** | Heap `1,112 → 883 MiB` (`1.26×`), ctx switches **4.68× fewer** |
+| **Sc.5B `world.block_entities_tick`** | 20.4 ms | 21.14 ms (`max 5.34 ms`) | **10.66 ms (`max 0.40 ms`)** | **1.98× (`13.3×` max)** | **1.91×** | `5B` avg MSPT `0.585 → 0.544 ms`; heap `8.21 → 5.27 MiB` (**1.56×**) |
+| ↳ `minecraft:hopper` (64k calls) | 12.1 ms | 12.66 ms | **5.69 ms** | **2.22×** | **2.13×** | Cooldown fast-path skips 7/8 chunk reads + 1-lock merge |
+| ↳ `minecraft:chest` (32k calls) | 1.2 ms | 1.22 ms | **0.00 ms (`0` calls)** | **∞** | **∞** | `needs_tick()` skips idle chests completely |
+| ↳ `world.flush_comparators` | 3.7 ms | 3.68 ms | **2.17 ms** | **1.70×** | **1.71×** | Interior-chunk single-lock comparator scan (`17 → 1` lookup) |
+
+> *Frequency note:* Phase 6 ran under `powersave` governor (~3.0 GHz vs Phase 5's ~3.6+ GHz boost, measurable on the untouched single-threaded `2_chunk_io_and_net_encode` control: `26.0 ms` in P5 vs `31.6 ms` in P6 = `1.215×` clock offset). Even at that 21.5% lower CPU clock, Phase 6 beat Phase 5 raw in `Sc.4` wall/p95, `Sc.3B` p95, and `Sc.5B` avg MSPT / hoppers / comparators, while cutting allocations **1.85×**, heap **1.31×**, threads **1.93×**, and involuntary context switches **3.22×**.
+
+---
+
+## Grand End-to-End Scorecard (Baseline `d2e008c16` → Phase 6 Complete)
+
+| Metric (All 9 Scenarios Summed) | Baseline | Phase 5 | Phase 6 Complete | Total Improvement |
+| :--- | ---: | ---: | ---: | ---: |
+| **Summed 9-Scenario Wall Time** | 20,288.5 ms *(30s suite)* | 5,628.4 ms *(10s suite)* | **5,895.3 ms** *(~4,850 ms clk-norm)* | **3.44× raw / ~4.18× clk-norm** |
+| **Summed Heap Allocated** | 28,420.8 MiB (`27.8 GiB`) | 2,786.6 MiB (`2.72 GiB`) | **2,127.2 MiB (`2.08 GiB`)** | **13.36× less heap** (`-25.7 GiB`!) |
+| **Summed Allocation Count** | 338,228,785 allocs | 9,097,888 allocs | **4,934,726 allocs** | **68.54× fewer allocs** (`-333.3M`!) |
+| **Peak Process RSS** | 3,823.8 MiB | 2,692.9 MiB | **2,406.6 MiB** | **-1.38 GiB** (`-37.1%`) |
+| **Peak Live OS Threads** | 77+ | 77 | **40** | **1.93× fewer threads** |
+| **Involuntary Context Switches** | — | 253,539 | **78,832** | **3.22× fewer vs P5** |
+| **3B 500 Mixed AI (P95 / Allocs)** | 167.1 mspt / 310.5M | 32.07 mspt / 4.51M | **28.67 mspt / 2.69M** | **5.83× p95 / 115× fewer allocs** |
+| **4 24 Bots + 300 Mobs (Wall / P95)** | 2,949 ms / 41.14 mspt | 1,444 ms / 20.91 mspt | **1,370 ms / 18.38 mspt** | **2.15× wall / 2.24× p95 / 7.9× less heap** |
+| **5A 1,000 TNT + 250 Mobs (Wall)** | 1,676.9 ms (`18.26 mspt`) | 772.3 ms (`8.37 mspt`) | **903.2 ms** (`2.4×` fewer ctx sw) | **1.86× raw / 3.18× less heap** |
+| **5B 800 Hoppers + Redstone (Avg MSPT)** | 0.70 mspt (`211.2 ms` wall) | 0.585 mspt (`57.2 ms`) | **0.544 mspt** (`10.7 ms` BE tick) | **3.39× wall / 7,944× fewer dust calls** |
+| **1B Worldgen (121 ch Allocs / Heap)** | 3,669k / 1,100 MiB | 689.0k / 265.1 MiB | **119.2k / 191.7 MiB** | **30.8× fewer allocs / 5.74× less heap** |
+| **2 Chunk I/O + Net Encode (Allocs)** | 176.2k (`48.6 ms`) | 15.8k (`26.0 ms`) | **15.8k** (`163×` Anvil ser allocs) | **11.1× fewer allocs** |

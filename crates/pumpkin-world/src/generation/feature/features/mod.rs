@@ -65,10 +65,19 @@ pub mod weighted_random_selector;
 
 use pumpkin_util::math::position::BlockPos;
 
+const EMPTY_NODE: u32 = u32::MAX;
+
 /// A hash set of [`BlockPos`] that preserves `OpenJDK` `java.util.HashSet<BlockPos>` iteration order.
+///
+/// Backed by a flat intrusive singly-linked arena (`head`/`tail` bucket arrays + contiguous `nodes`
+/// slab) so resizes and TLS reuse perform zero per-bucket heap allocations while preserving the
+/// exact `OpenJDK` bucket index, FIFO chain order, and power-of-two resize-split order.
 #[derive(Clone, Debug)]
 pub struct JavaBlockPosHashSet {
-    buckets: Vec<Vec<(i32, BlockPos)>>,
+    head: Vec<u32>,
+    tail: Vec<u32>,
+    nodes: Vec<(i32, BlockPos, u32)>,
+    cap: usize,
     len: usize,
     threshold: usize,
 }
@@ -83,7 +92,10 @@ impl JavaBlockPosHashSet {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            buckets: vec![Vec::new(); 16],
+            head: vec![EMPTY_NODE; 16],
+            tail: vec![EMPTY_NODE; 16],
+            nodes: Vec::new(),
+            cap: 16,
             len: 0,
             threshold: 12,
         }
@@ -101,12 +113,24 @@ impl JavaBlockPosHashSet {
 
     pub fn insert(&mut self, pos: BlockPos) -> bool {
         let hash = Self::hash(pos);
-        let cap = self.buckets.len();
-        let idx = (hash as usize) & (cap - 1);
-        if self.buckets[idx].iter().any(|&(_, p)| p == pos) {
-            return false;
+        let idx = (hash as usize) & (self.cap - 1);
+        let mut cur = self.head[idx];
+        while cur != EMPTY_NODE {
+            let (_, p, next) = self.nodes[cur as usize];
+            if p == pos {
+                return false;
+            }
+            cur = next;
         }
-        self.buckets[idx].push((hash, pos));
+        let node_idx = self.nodes.len() as u32;
+        self.nodes.push((hash, pos, EMPTY_NODE));
+        let prev_tail = self.tail[idx];
+        if prev_tail == EMPTY_NODE {
+            self.head[idx] = node_idx;
+        } else {
+            self.nodes[prev_tail as usize].2 = node_idx;
+        }
+        self.tail[idx] = node_idx;
         self.len += 1;
         if self.len > self.threshold {
             self.resize();
@@ -117,8 +141,16 @@ impl JavaBlockPosHashSet {
     #[must_use]
     pub fn contains(&self, pos: &BlockPos) -> bool {
         let hash = Self::hash(*pos);
-        let idx = (hash as usize) & (self.buckets.len() - 1);
-        self.buckets[idx].iter().any(|(_, p)| p == pos)
+        let idx = (hash as usize) & (self.cap - 1);
+        let mut cur = self.head[idx];
+        while cur != EMPTY_NODE {
+            let (_, p, next) = self.nodes[cur as usize];
+            if p == *pos {
+                return true;
+            }
+            cur = next;
+        }
+        false
     }
 
     #[must_use]
@@ -132,73 +164,150 @@ impl JavaBlockPosHashSet {
     }
 
     pub fn pop_first(&mut self) -> Option<BlockPos> {
-        for bucket in &mut self.buckets {
-            if !bucket.is_empty() {
+        if self.len == 0 {
+            return None;
+        }
+        for b in 0..self.cap {
+            let h = self.head[b];
+            if h != EMPTY_NODE {
+                let (_, pos, next) = self.nodes[h as usize];
+                self.head[b] = next;
+                if next == EMPTY_NODE {
+                    self.tail[b] = EMPTY_NODE;
+                }
                 self.len -= 1;
-                return Some(bucket.remove(0).1);
+                return Some(pos);
             }
         }
         None
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &BlockPos> {
-        self.buckets
-            .iter()
-            .flat_map(|bucket| bucket.iter().map(|(_, pos)| pos))
+    #[must_use]
+    pub const fn iter(&self) -> JavaBlockPosHashSetIter<'_> {
+        JavaBlockPosHashSetIter {
+            set: self,
+            bucket: 0,
+            cur: EMPTY_NODE,
+        }
     }
 
     pub fn clear(&mut self) {
-        for bucket in &mut self.buckets {
-            bucket.clear();
-        }
-        if self.buckets.len() > 16 {
-            self.buckets.truncate(16);
-            self.threshold = 12;
-        }
+        self.head[..self.cap].fill(EMPTY_NODE);
+        self.tail[..self.cap].fill(EMPTY_NODE);
+        self.nodes.clear();
+        self.cap = 16;
+        self.threshold = 12;
         self.len = 0;
     }
 
     pub fn drain_into_vec(&mut self, out: &mut Vec<BlockPos>) {
         out.clear();
         out.reserve(self.len);
-        for bucket in &mut self.buckets {
-            for (_, pos) in bucket.drain(..) {
+        for b in 0..self.cap {
+            let mut cur = self.head[b];
+            self.head[b] = EMPTY_NODE;
+            self.tail[b] = EMPTY_NODE;
+            while cur != EMPTY_NODE {
+                let (_, pos, next) = self.nodes[cur as usize];
                 out.push(pos);
+                cur = next;
             }
         }
-        if self.buckets.len() > 16 {
-            self.buckets.truncate(16);
-            self.threshold = 12;
-        }
+        self.nodes.clear();
+        self.cap = 16;
+        self.threshold = 12;
         self.len = 0;
     }
 
     #[must_use]
     pub fn into_vec(self) -> Vec<BlockPos> {
         let mut out = Vec::with_capacity(self.len);
-        for bucket in self.buckets {
-            for (_, pos) in bucket {
+        for b in 0..self.cap {
+            let mut cur = self.head[b];
+            while cur != EMPTY_NODE {
+                let (_, pos, next) = self.nodes[cur as usize];
                 out.push(pos);
+                cur = next;
             }
         }
         out
     }
 
     fn resize(&mut self) {
-        let old_cap = self.buckets.len();
+        let old_cap = self.cap;
         let new_cap = old_cap << 1;
+        self.cap = new_cap;
         self.threshold <<= 1;
-        let mut new_buckets = vec![Vec::new(); new_cap];
-        for (j, bucket) in self.buckets.drain(..).enumerate() {
-            for (hash, pos) in bucket {
-                if (hash as usize & old_cap) == 0 {
-                    new_buckets[j].push((hash, pos));
-                } else {
-                    new_buckets[j + old_cap].push((hash, pos));
-                }
-            }
+        if self.head.len() < new_cap {
+            self.head.resize(new_cap, EMPTY_NODE);
+            self.tail.resize(new_cap, EMPTY_NODE);
+        } else {
+            self.head[old_cap..new_cap].fill(EMPTY_NODE);
+            self.tail[old_cap..new_cap].fill(EMPTY_NODE);
         }
-        self.buckets = new_buckets;
+        for j in 0..old_cap {
+            let mut cur = self.head[j];
+            if cur == EMPTY_NODE {
+                continue;
+            }
+            let mut lo_head = EMPTY_NODE;
+            let mut lo_tail = EMPTY_NODE;
+            let mut hi_head = EMPTY_NODE;
+            let mut hi_tail = EMPTY_NODE;
+            while cur != EMPTY_NODE {
+                let (hash, _, next) = self.nodes[cur as usize];
+                if (hash as usize & old_cap) == 0 {
+                    if lo_tail == EMPTY_NODE {
+                        lo_head = cur;
+                    } else {
+                        self.nodes[lo_tail as usize].2 = cur;
+                    }
+                    lo_tail = cur;
+                } else {
+                    if hi_tail == EMPTY_NODE {
+                        hi_head = cur;
+                    } else {
+                        self.nodes[hi_tail as usize].2 = cur;
+                    }
+                    hi_tail = cur;
+                }
+                cur = next;
+            }
+            if lo_tail != EMPTY_NODE {
+                self.nodes[lo_tail as usize].2 = EMPTY_NODE;
+            }
+            if hi_tail != EMPTY_NODE {
+                self.nodes[hi_tail as usize].2 = EMPTY_NODE;
+            }
+            self.head[j] = lo_head;
+            self.tail[j] = lo_tail;
+            self.head[j + old_cap] = hi_head;
+            self.tail[j + old_cap] = hi_tail;
+        }
+    }
+}
+
+pub struct JavaBlockPosHashSetIter<'a> {
+    set: &'a JavaBlockPosHashSet,
+    bucket: usize,
+    cur: u32,
+}
+
+impl<'a> Iterator for JavaBlockPosHashSetIter<'a> {
+    type Item = &'a BlockPos;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.cur == EMPTY_NODE {
+            if self.bucket >= self.set.cap {
+                return None;
+            }
+            self.cur = self.set.head[self.bucket];
+            self.bucket += 1;
+        }
+        let (_, ref pos, next) = self.set.nodes[self.cur as usize];
+        self.cur = next;
+        Some(pos)
     }
 }
 
@@ -212,29 +321,12 @@ impl FromIterator<BlockPos> for JavaBlockPosHashSet {
     }
 }
 
-type BucketEntryMap<'a> =
-    std::iter::Map<std::slice::Iter<'a, (i32, BlockPos)>, fn(&(i32, BlockPos)) -> &BlockPos>;
-
 impl<'a> IntoIterator for &'a JavaBlockPosHashSet {
     type Item = &'a BlockPos;
-    type IntoIter = std::iter::FlatMap<
-        std::slice::Iter<'a, Vec<(i32, BlockPos)>>,
-        BucketEntryMap<'a>,
-        fn(&'a Vec<(i32, BlockPos)>) -> BucketEntryMap<'a>,
-    >;
+    type IntoIter = JavaBlockPosHashSetIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        const fn map_entry((_, pos): &(i32, BlockPos)) -> &BlockPos {
-            pos
-        }
-        #[expect(
-            clippy::ptr_arg,
-            reason = "slice::Iter<Vec<...>> passes &Vec to fn pointer"
-        )]
-        fn map_bucket(bucket: &Vec<(i32, BlockPos)>) -> BucketEntryMap<'_> {
-            bucket.iter().map(map_entry)
-        }
-        self.buckets.iter().flat_map(map_bucket)
+        self.iter()
     }
 }
 

@@ -87,6 +87,10 @@ macro_rules! impl_block_entity_for_chest {
                 );
             }
 
+            fn needs_tick(&self) -> bool {
+                self.viewers.has_pending_update()
+            }
+
             fn get_inventory(self: Arc<Self>) -> Option<Arc<dyn pumpkin_inventory::Inventory>> {
                 Some(self)
             }
@@ -227,6 +231,52 @@ macro_rules! impl_inventory_for_chest {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 items.iter().all(|s| s.is_empty())
+            }
+
+            fn is_full(&self) -> bool {
+                let items = self
+                    .items
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                items
+                    .iter()
+                    .all(|s| !s.is_empty() && s.item_count >= s.get_max_stack_size())
+            }
+
+            fn try_merge_stack(&self, stack: &mut ItemStack) -> Option<bool> {
+                let max_count = self.get_max_count_per_stack();
+                let mut moved = false;
+                {
+                    let mut items = self
+                        .items
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for dst in items.iter_mut() {
+                        if stack.is_empty() {
+                            break;
+                        }
+                        if dst.is_empty() {
+                            *dst = if stack.item_count > max_count {
+                                stack.split(max_count)
+                            } else {
+                                std::mem::replace(stack, ItemStack::EMPTY.clone())
+                            };
+                            moved = true;
+                        } else if dst.are_items_and_components_equal(stack) {
+                            let space = stack.get_max_stack_size().saturating_sub(dst.item_count);
+                            let take = stack.item_count.min(space);
+                            if take > 0 {
+                                stack.decrement(take);
+                                dst.increment(take);
+                                moved = true;
+                            }
+                        }
+                    }
+                }
+                if moved {
+                    self.mark_dirty();
+                }
+                Some(moved)
             }
 
             fn get_stack(&self, slot: usize) -> ItemStack {

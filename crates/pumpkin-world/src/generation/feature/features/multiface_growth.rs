@@ -6,6 +6,39 @@ use pumpkin_util::{
 
 use crate::generation::proto_chunk::GenerationCache;
 
+/// Stack-allocated buffer for up to 6 block directions (zero heap allocations).
+#[derive(Clone, Copy)]
+struct DirBuf {
+    dirs: [BlockDirection; 6],
+    len: usize,
+}
+
+impl DirBuf {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            dirs: [BlockDirection::Down; 6],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    const fn push(&mut self, dir: BlockDirection) {
+        self.dirs[self.len] = dir;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[BlockDirection] {
+        &self.dirs[..self.len]
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [BlockDirection] {
+        &mut self.dirs[..self.len]
+    }
+}
+
 pub struct MultifaceGrowthFeature {
     pub place_block: pumpkin_data::BlockId,
     pub search_range: i32,
@@ -32,11 +65,11 @@ impl MultifaceGrowthFeature {
         }
 
         let shuffled_dirs = self.get_shuffled_directions(random);
-        if self.place_growth_if_possible(chunk, pos, random, &shuffled_dirs) {
+        if self.place_growth_if_possible(chunk, pos, random, shuffled_dirs.as_slice()) {
             return true;
         }
 
-        for search_direction in shuffled_dirs {
+        for &search_direction in shuffled_dirs.as_slice() {
             let placement_directions =
                 self.get_shuffled_directions_except(random, search_direction.opposite());
 
@@ -46,7 +79,12 @@ impl MultifaceGrowthFeature {
                 continue;
             }
 
-            if self.place_growth_if_possible(chunk, cur_pos, random, &placement_directions) {
+            if self.place_growth_if_possible(
+                chunk,
+                cur_pos,
+                random,
+                placement_directions.as_slice(),
+            ) {
                 return true;
             }
         }
@@ -218,8 +256,8 @@ impl MultifaceGrowthFeature {
         chunk.set_block_state(&pos.0, BlockState::from_id(state_id));
     }
 
-    fn get_valid_directions(&self) -> Vec<BlockDirection> {
-        let mut dirs = Vec::with_capacity(6);
+    fn get_valid_directions(&self) -> DirBuf {
+        let mut dirs = DirBuf::new();
         if self.can_place_on_ceiling {
             dirs.push(BlockDirection::Up);
         }
@@ -227,18 +265,19 @@ impl MultifaceGrowthFeature {
             dirs.push(BlockDirection::Down);
         }
         if self.can_place_on_wall {
-            dirs.extend(
-                BlockDirection::horizontal_worldgen().map(BlockDirection::from_cardinal_direction),
-            );
+            for cardinal in BlockDirection::horizontal_worldgen() {
+                dirs.push(BlockDirection::from_cardinal_direction(cardinal));
+            }
         }
         dirs
     }
 
-    fn get_shuffled_directions(&self, random: &mut RandomGenerator) -> Vec<BlockDirection> {
+    fn get_shuffled_directions(&self, random: &mut RandomGenerator) -> DirBuf {
         let mut dirs = self.get_valid_directions();
-        for i in (1..dirs.len()).rev() {
+        let slice = dirs.as_mut_slice();
+        for i in (1..slice.len()).rev() {
             let j = random.next_bounded_i32((i + 1) as i32) as usize;
-            dirs.swap(i, j);
+            slice.swap(i, j);
         }
         dirs
     }
@@ -247,15 +286,26 @@ impl MultifaceGrowthFeature {
         &self,
         random: &mut RandomGenerator,
         exclude: BlockDirection,
-    ) -> Vec<BlockDirection> {
-        let mut dirs: Vec<BlockDirection> = self
-            .get_valid_directions()
-            .into_iter()
-            .filter(|&d| d != exclude)
-            .collect();
-        for i in (1..dirs.len()).rev() {
+    ) -> DirBuf {
+        let mut dirs = DirBuf::new();
+        if self.can_place_on_ceiling && exclude != BlockDirection::Up {
+            dirs.push(BlockDirection::Up);
+        }
+        if self.can_place_on_floor && exclude != BlockDirection::Down {
+            dirs.push(BlockDirection::Down);
+        }
+        if self.can_place_on_wall {
+            for cardinal in BlockDirection::horizontal_worldgen() {
+                let d = BlockDirection::from_cardinal_direction(cardinal);
+                if d != exclude {
+                    dirs.push(d);
+                }
+            }
+        }
+        let slice = dirs.as_mut_slice();
+        for i in (1..slice.len()).rev() {
             let j = random.next_bounded_i32((i + 1) as i32) as usize;
-            dirs.swap(i, j);
+            slice.swap(i, j);
         }
         dirs
     }

@@ -883,6 +883,9 @@ impl EntityIndex {
         area: BoundingBox,
         matches: F,
     ) -> impl Iterator<Item = Arc<dyn EntityBase>> + use<F> {
+        if entities_swap.load().is_empty() {
+            return Vec::new().into_iter();
+        }
         let mut results = Vec::new();
         self.with_index(entities_swap, |index| {
             SCRATCH_SLOTS.with_borrow_mut(|scratch| {

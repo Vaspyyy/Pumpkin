@@ -96,8 +96,8 @@ pub struct GenerationSchedule {
     generation_pool: Arc<rayon::ThreadPool>,
 }
 
-/// Shared bounded `ChunkGen` Rayon pool reused across all dimensions and worlds
-/// to prevent per-dimension thread oversubscription.
+/// Shared bounded `ChunkGen` Rayon pool reused across all dimensions, worlds,
+/// and background compute tasks to prevent thread oversubscription.
 static SHARED_GENERATION_POOL: std::sync::LazyLock<Arc<rayon::ThreadPool>> =
     std::sync::LazyLock::new(|| {
         let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -110,6 +110,13 @@ static SHARED_GENERATION_POOL: std::sync::LazyLock<Arc<rayon::ThreadPool>> =
                 .expect("Failed to build Chunk Generation ThreadPool"),
         )
     });
+
+/// Returns the shared background CPU Rayon pool used by chunk generation and
+/// background compute tasks (chunk encoding, crypto, auth).
+#[must_use]
+pub fn shared_generation_pool() -> Arc<rayon::ThreadPool> {
+    Arc::clone(&SHARED_GENERATION_POOL)
+}
 
 impl GenerationSchedule {
     fn publish_chunk(&self, pos: ChunkPos, chunk: SyncChunk) -> Option<SyncChunk> {

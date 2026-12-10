@@ -17,6 +17,7 @@ impl RandomSpreadFoliagePlacer {
     #[expect(clippy::too_many_arguments)]
     pub fn generate<T: GenerationCache>(
         &self,
+        foliage_positions: &mut Vec<BlockPos>,
         chunk: &mut T,
         random: &mut RandomGenerator,
         node: &TreeNode,
@@ -24,8 +25,7 @@ impl RandomSpreadFoliagePlacer {
         radius: i32,
         _offset: i32,
         foliage_provider: &BlockStateProvider,
-    ) -> Vec<BlockPos> {
-        let mut foliage_positions = Vec::new();
+    ) {
         for _ in 0..self.leaf_placement_attempts {
             let pos = BlockPos(node.center.0.add(&Vector3::new(
                 random.next_bounded_i32(radius) - random.next_bounded_i32(radius),
@@ -36,7 +36,6 @@ impl RandomSpreadFoliagePlacer {
                 foliage_positions.push(pos);
             }
         }
-        foliage_positions
     }
     pub fn get_random_height(&self, random: &mut RandomGenerator) -> i32 {
         self.foliage_height.get(random)

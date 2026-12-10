@@ -75,6 +75,11 @@ pub trait BlockEntity: Any + Send + Sync {
     where
         Self: Sized;
     fn tick(&self, _world: &Arc<World>) {}
+    /// Returns `false` when this block entity has no work to do on the current tick
+    /// (e.g. an idle chest with no viewer-count transitions).
+    fn needs_tick(&self) -> bool {
+        true
+    }
     fn resource_location(&self) -> &'static str;
     fn get_position(&self) -> BlockPos;
 

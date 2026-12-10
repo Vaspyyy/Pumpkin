@@ -14,6 +14,7 @@ impl DarkOakFoliagePlacer {
     #[expect(clippy::too_many_arguments)]
     pub fn generate<T: GenerationCache>(
         &self,
+        foliage_positions: &mut Vec<BlockPos>,
         chunk: &mut T,
         random: &mut RandomGenerator,
         node: &TreeNode,
@@ -21,12 +22,11 @@ impl DarkOakFoliagePlacer {
         radius: i32,
         offset: i32,
         foliage_provider: &BlockStateProvider,
-    ) -> Vec<BlockPos> {
-        let mut foliage_positions = Vec::new();
+    ) {
         let pos = node.center.up_height(offset);
         let is_giant = node.giant_trunk;
         FoliagePlacer::generate_square(
-            &mut foliage_positions,
+            foliage_positions,
             self,
             chunk,
             random,
@@ -38,7 +38,7 @@ impl DarkOakFoliagePlacer {
         );
         if is_giant {
             FoliagePlacer::generate_square(
-                &mut foliage_positions,
+                foliage_positions,
                 self,
                 chunk,
                 random,
@@ -49,7 +49,7 @@ impl DarkOakFoliagePlacer {
                 foliage_provider,
             );
             FoliagePlacer::generate_square(
-                &mut foliage_positions,
+                foliage_positions,
                 self,
                 chunk,
                 random,
@@ -61,7 +61,7 @@ impl DarkOakFoliagePlacer {
             );
             if random.next_bool() {
                 FoliagePlacer::generate_square(
-                    &mut foliage_positions,
+                    foliage_positions,
                     self,
                     chunk,
                     random,
@@ -74,7 +74,7 @@ impl DarkOakFoliagePlacer {
             }
         } else {
             FoliagePlacer::generate_square(
-                &mut foliage_positions,
+                foliage_positions,
                 self,
                 chunk,
                 random,
@@ -85,7 +85,6 @@ impl DarkOakFoliagePlacer {
                 foliage_provider,
             );
         }
-        foliage_positions
     }
 
     #[must_use]

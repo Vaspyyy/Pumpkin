@@ -127,6 +127,7 @@ pub struct TickData {
 #[derive(Clone, Copy)]
 pub struct RandomTickSample {
     pub position: BlockPos,
+    pub block_state_id: BlockStateId,
     pub tick_block: bool,
     pub tick_fluid: bool,
 }
@@ -616,6 +617,13 @@ impl Level {
             random_ticks: Vec::with_capacity(active_chunks.len() * 3),
         };
 
+        // Fast thread-local LCG matching vanilla `Level.randValue` (`x = x * 3 + 1013904223`),
+        // avoiding per-sample ChaCha20 CSPRNG calls in `rand::random::<u32>()`.
+        thread_local! {
+            static RANDOM_TICK_LCG: std::cell::Cell<u32> = std::cell::Cell::new(rand::random::<u32>());
+        }
+        let mut lcg = RANDOM_TICK_LCG.with(std::cell::Cell::get);
+
         // 1. Process active chunks (random ticks, block entities)
         for pos in active_chunks {
             if let Some(chunk) = self.loaded_chunks.get(pos) {
@@ -640,10 +648,11 @@ impl Level {
                         }
                         let y_base = min_y + (i as i32 * 16);
                         for _ in 0..samples_per_section {
-                            let r = rand::random::<u32>();
+                            lcg = lcg.wrapping_mul(3).wrapping_add(1_013_904_223);
+                            let r = lcg >> 2;
                             let x_offset = (r & 0xF) as usize;
-                            let z_offset = (r >> 8 & 0xF) as usize;
-                            let y_in_section = ((r >> 4) & 0xF) as usize;
+                            let z_offset = ((r >> 8) & 0xF) as usize;
+                            let y_in_section = ((r >> 16) & 0xF) as usize;
 
                             let block_state_id = sections[i].get(x_offset, y_in_section, z_offset);
                             let tick_block = has_random_ticks(block_state_id);
@@ -655,6 +664,7 @@ impl Level {
                                         y_base + y_in_section as i32,
                                         chunk_z_base + z_offset as i32,
                                     ),
+                                    block_state_id,
                                     tick_block,
                                     tick_fluid,
                                 });
@@ -664,6 +674,7 @@ impl Level {
                 }
             }
         }
+        RANDOM_TICK_LCG.with(|cell| cell.set(lcg));
 
         // 2. Process chunks with scheduled ticks
         // We collect keys first to avoid holding DashSet shard lock while accessing loaded_chunks (deadlock risk)

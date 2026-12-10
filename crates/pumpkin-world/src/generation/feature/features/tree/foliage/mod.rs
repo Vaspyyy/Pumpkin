@@ -115,28 +115,16 @@ impl FoliagePlacer {
         foliage_provider: &BlockStateProvider,
     ) {
         let offset = self.offset.get(random);
-        if let FoliageType::Cherry(cherry) = &self.r#type {
-            cherry.generate(
-                foliage_positions,
-                chunk,
-                random,
-                node,
-                foliage_height,
-                radius,
-                offset,
-                foliage_provider,
-            );
-        } else {
-            foliage_positions.extend(self.r#type.generate(
-                chunk,
-                random,
-                node,
-                foliage_height,
-                radius,
-                offset,
-                foliage_provider,
-            ));
-        }
+        self.r#type.generate(
+            foliage_positions,
+            chunk,
+            random,
+            node,
+            foliage_height,
+            radius,
+            offset,
+            foliage_provider,
+        );
     }
 
     pub fn get_random_radius(&self, random: &mut RandomGenerator, base_height: i32) -> i32 {
@@ -295,6 +283,7 @@ impl FoliageType {
     #[expect(clippy::too_many_lines)]
     pub fn generate<T: GenerationCache>(
         &self,
+        foliage_positions: &mut Vec<BlockPos>,
         chunk: &mut T,
         random: &mut RandomGenerator,
         node: &TreeNode,
@@ -302,9 +291,10 @@ impl FoliageType {
         radius: i32,
         offset: i32,
         foliage_provider: &BlockStateProvider,
-    ) -> Vec<BlockPos> {
+    ) {
         match self {
             Self::Blob(blob) => blob.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,
@@ -314,6 +304,7 @@ impl FoliageType {
                 foliage_provider,
             ),
             Self::Spruce(spruce) => spruce.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,
@@ -323,6 +314,7 @@ impl FoliageType {
                 foliage_provider,
             ),
             Self::Pine(pine) => pine.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,
@@ -332,6 +324,7 @@ impl FoliageType {
                 foliage_provider,
             ),
             Self::Acacia(acacia) => acacia.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,
@@ -341,6 +334,7 @@ impl FoliageType {
                 foliage_provider,
             ),
             Self::Bush(bush) => bush.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,
@@ -350,6 +344,7 @@ impl FoliageType {
                 foliage_provider,
             ),
             Self::Fancy(fancy) => fancy.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,
@@ -359,6 +354,7 @@ impl FoliageType {
                 foliage_provider,
             ),
             Self::Jungle(jungle) => jungle.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,
@@ -368,6 +364,7 @@ impl FoliageType {
                 foliage_provider,
             ),
             Self::MegaPine(mega_pine) => mega_pine.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,
@@ -377,6 +374,7 @@ impl FoliageType {
                 foliage_provider,
             ),
             Self::DarkOak(dark_oak) => dark_oak.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,
@@ -386,6 +384,7 @@ impl FoliageType {
                 foliage_provider,
             ),
             Self::RandomSpread(random_spread) => random_spread.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,
@@ -394,21 +393,18 @@ impl FoliageType {
                 offset,
                 foliage_provider,
             ),
-            Self::Cherry(cherry) => {
-                let mut positions = Vec::new();
-                cherry.generate(
-                    &mut positions,
-                    chunk,
-                    random,
-                    node,
-                    foliage_height,
-                    radius,
-                    offset,
-                    foliage_provider,
-                );
-                positions
-            }
+            Self::Cherry(cherry) => cherry.generate(
+                foliage_positions,
+                chunk,
+                random,
+                node,
+                foliage_height,
+                radius,
+                offset,
+                foliage_provider,
+            ),
             Self::Poplar(poplar) => poplar.generate(
+                foliage_positions,
                 chunk,
                 random,
                 node,

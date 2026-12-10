@@ -48,6 +48,19 @@ impl Inventory for DoubleInventory {
         self.first.is_empty() && self.second.is_empty()
     }
 
+    fn is_full(&self) -> bool {
+        self.first.is_full() && self.second.is_full()
+    }
+
+    fn try_merge_stack(&self, stack: &mut ItemStack) -> Option<bool> {
+        let first_moved = self.first.try_merge_stack(stack)?;
+        if stack.is_empty() {
+            return Some(first_moved);
+        }
+        let second_moved = self.second.try_merge_stack(stack)?;
+        Some(first_moved || second_moved)
+    }
+
     fn get_stack(&self, slot: usize) -> ItemStack {
         if slot >= self.first.size() {
             self.second.get_stack(slot - self.first.size())

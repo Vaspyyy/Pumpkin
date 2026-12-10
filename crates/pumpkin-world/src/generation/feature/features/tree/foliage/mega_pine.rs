@@ -16,6 +16,7 @@ impl MegaPineFoliagePlacer {
     #[expect(clippy::too_many_arguments)]
     pub fn generate<T: GenerationCache>(
         &self,
+        foliage_positions: &mut Vec<BlockPos>,
         chunk: &mut T,
         random: &mut RandomGenerator,
         node: &TreeNode,
@@ -23,8 +24,7 @@ impl MegaPineFoliagePlacer {
         radius: i32,
         offset: i32,
         foliage_provider: &BlockStateProvider,
-    ) -> Vec<BlockPos> {
-        let mut foliage_positions = Vec::new();
+    ) {
         let pos = node.center;
         let mut current_radius = 0;
         for y in (pos.0.y - foliage_height + offset)..=(pos.0.y + offset) {
@@ -38,7 +38,7 @@ impl MegaPineFoliagePlacer {
                 computed_radius
             };
             FoliagePlacer::generate_square(
-                &mut foliage_positions,
+                foliage_positions,
                 self,
                 chunk,
                 random,
@@ -50,7 +50,6 @@ impl MegaPineFoliagePlacer {
             );
             current_radius = computed_radius;
         }
-        foliage_positions
     }
     pub fn get_random_height(&self, random: &mut RandomGenerator) -> i32 {
         self.crown_height.get(random)

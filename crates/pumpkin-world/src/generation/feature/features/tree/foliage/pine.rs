@@ -16,6 +16,7 @@ impl PineFoliagePlacer {
     #[expect(clippy::too_many_arguments)]
     pub fn generate<T: GenerationCache>(
         &self,
+        foliage_positions: &mut Vec<BlockPos>,
         chunk: &mut T,
         random: &mut RandomGenerator,
         node: &TreeNode,
@@ -23,12 +24,11 @@ impl PineFoliagePlacer {
         iradius: i32,
         offset: i32,
         foliage_provider: &BlockStateProvider,
-    ) -> Vec<BlockPos> {
-        let mut foliage_positions = Vec::new();
+    ) {
         let mut radius = 0;
         for y in (offset - foliage_height..=offset).rev() {
             FoliagePlacer::generate_square(
-                &mut foliage_positions,
+                foliage_positions,
                 self,
                 chunk,
                 random,
@@ -44,7 +44,6 @@ impl PineFoliagePlacer {
                 radius += 1;
             }
         }
-        foliage_positions
     }
 
     pub fn get_random_radius(

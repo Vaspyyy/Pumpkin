@@ -17,6 +17,7 @@ impl PoplarFoliagePlacer {
     #[expect(clippy::too_many_arguments)]
     pub fn generate<T: GenerationCache>(
         &self,
+        foliage_positions: &mut Vec<BlockPos>,
         chunk: &mut T,
         random: &mut RandomGenerator,
         node: &TreeNode,
@@ -24,14 +25,13 @@ impl PoplarFoliagePlacer {
         leaf_radius: i32,
         offset: i32,
         foliage_provider: &BlockStateProvider,
-    ) -> Vec<BlockPos> {
-        let mut foliage_positions = Vec::new();
+    ) {
         let pos = node.center.up_height(offset);
         let current_radius = leaf_radius + node.foliage_radius - 1;
         let flipped = random.next_bool();
 
         self.generate_rhombus(
-            &mut foliage_positions,
+            foliage_positions,
             chunk,
             random,
             pos,
@@ -43,7 +43,7 @@ impl PoplarFoliagePlacer {
             flipped,
         );
         self.generate_rhombus(
-            &mut foliage_positions,
+            foliage_positions,
             chunk,
             random,
             pos,
@@ -55,7 +55,7 @@ impl PoplarFoliagePlacer {
             flipped,
         );
         self.generate_rhombus(
-            &mut foliage_positions,
+            foliage_positions,
             chunk,
             random,
             pos,
@@ -68,7 +68,7 @@ impl PoplarFoliagePlacer {
         );
         for y in (1..=foliage_height - 4).rev() {
             self.generate_rhombus(
-                &mut foliage_positions,
+                foliage_positions,
                 chunk,
                 random,
                 pos,
@@ -81,7 +81,7 @@ impl PoplarFoliagePlacer {
             );
         }
         self.generate_rhombus(
-            &mut foliage_positions,
+            foliage_positions,
             chunk,
             random,
             pos,
@@ -93,7 +93,7 @@ impl PoplarFoliagePlacer {
             flipped,
         );
         self.generate_rhombus(
-            &mut foliage_positions,
+            foliage_positions,
             chunk,
             random,
             pos,
@@ -104,7 +104,6 @@ impl PoplarFoliagePlacer {
             foliage_height,
             flipped,
         );
-        foliage_positions
     }
 
     pub fn get_random_height(&self, random: &mut RandomGenerator) -> i32 {

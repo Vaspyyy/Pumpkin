@@ -1878,6 +1878,11 @@ impl World {
 
     #[expect(clippy::too_many_lines)]
     pub fn tick(self: &Arc<Self>, server: &Arc<Server>) {
+        type BlockEntityTickScratch = (Vec<Arc<dyn BlockEntity>>, Vec<Arc<dyn BlockEntity>>);
+        thread_local! {
+            static TICK_BE_SCRATCH: std::cell::RefCell<BlockEntityTickScratch> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
         pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldTick);
         let start = std::time::Instant::now();
         let (alloc_start_cnt, alloc_start_bytes) = pumpkin_profiler::thread_alloc_counters();
@@ -2236,42 +2241,80 @@ impl World {
         let entity_tracker_ns = t_tracker.elapsed().as_nanos() as u64;
 
         let t_be = std::time::Instant::now();
-        let mut block_entities: Vec<Arc<dyn BlockEntity>> = Vec::new();
-        {
-            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldBlockEntitiesCollect);
-            if self.block_entities.len() < active_chunks.len() {
-                for chunk_block_entities in &self.block_entities {
-                    if active_chunks.contains(chunk_block_entities.key()) {
-                        block_entities.extend(chunk_block_entities.values().cloned());
+        let block_entity_count = TICK_BE_SCRATCH.with(|cell| {
+            let (mut block_entities, mut ticking_block_entities) = {
+                let mut pair = cell.borrow_mut();
+                (std::mem::take(&mut pair.0), std::mem::take(&mut pair.1))
+            };
+            block_entities.clear();
+            ticking_block_entities.clear();
+            {
+                pumpkin_profiler::profile_scope!(
+                    pumpkin_profiler::SpanId::WorldBlockEntitiesCollect
+                );
+                if self.block_entities.len() < active_chunks.len() {
+                    for chunk_block_entities in &self.block_entities {
+                        if active_chunks.contains(chunk_block_entities.key()) {
+                            for be in chunk_block_entities.values() {
+                                if be.needs_tick() {
+                                    ticking_block_entities.push(Arc::clone(be));
+                                }
+                                block_entities.push(Arc::clone(be));
+                            }
+                        }
                     }
-                }
-            } else {
-                for chunk_pos in active_chunks.iter() {
-                    if let Some(chunk_block_entities) = self.block_entities.get(chunk_pos) {
-                        block_entities.extend(chunk_block_entities.values().cloned());
+                } else {
+                    for chunk_pos in active_chunks.iter() {
+                        if let Some(chunk_block_entities) = self.block_entities.get(chunk_pos) {
+                            for be in chunk_block_entities.values() {
+                                if be.needs_tick() {
+                                    ticking_block_entities.push(Arc::clone(be));
+                                }
+                                block_entities.push(Arc::clone(be));
+                            }
+                        }
                     }
                 }
             }
-        }
-        let block_entity_count = block_entities.len();
+            let count = block_entities.len();
 
-        {
-            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldBlockEntitiesTick);
-            block_entities.par_chunks(16).for_each(|batch| {
-                for be in batch {
-                    pumpkin_profiler::profile_labeled!(
-                        pumpkin_profiler::SpanId::WorldBlockEntityType,
-                        be.resource_location()
-                    );
-                    be.tick(self);
+            if !ticking_block_entities.is_empty() {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldBlockEntitiesTick);
+                // Avoid Rayon dispatch/barrier overhead when ticking small/medium BE counts.
+                if ticking_block_entities.len() < 1024 {
+                    for be in &ticking_block_entities {
+                        pumpkin_profiler::profile_labeled!(
+                            pumpkin_profiler::SpanId::WorldBlockEntityType,
+                            be.resource_location()
+                        );
+                        be.tick(self);
+                    }
+                } else {
+                    ticking_block_entities.par_chunks(256).for_each(|batch| {
+                        for be in batch {
+                            pumpkin_profiler::profile_labeled!(
+                                pumpkin_profiler::SpanId::WorldBlockEntityType,
+                                be.resource_location()
+                            );
+                            be.tick(self);
+                        }
+                    });
                 }
-            });
-        };
-        {
-            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldFlushComparators);
-            // Drained after all ticks, so changes (hopper -> chest) land in the same tick.
-            self.flush_comparator_updates(&block_entities);
-        };
+            }
+            {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldFlushComparators);
+                // Drained after all ticks, so changes (hopper -> chest) land in the same tick.
+                self.flush_comparator_updates(&block_entities);
+            };
+
+            // Release all Arc references before returning buffers to TLS capacity cache.
+            block_entities.clear();
+            ticking_block_entities.clear();
+            let mut pair = cell.borrow_mut();
+            pair.0 = block_entities;
+            pair.1 = ticking_block_entities;
+            count
+        });
         let block_entity_elapsed = t_be.elapsed();
 
         let t_tail = std::time::Instant::now();
@@ -2691,106 +2734,121 @@ impl World {
             .clone();
         let tick_data = self.level.get_tick_data(&active_chunks, random_tick_speed);
 
-        // 1. Parallel Block Ticks via Rayon
-        {
+        // 1. Block Ticks (serial for small batches to avoid Rayon dispatch overhead)
+        if !tick_data.block_ticks.is_empty() {
             pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickBlockScheduled);
             pumpkin_profiler::profile_count_add!(
                 pumpkin_profiler::CounterId::ScheduledBlockTicks,
                 tick_data.block_ticks.len()
             );
-            let world = self.clone();
-            tick_data
-                .block_ticks
-                .par_chunks(BATCH_SIZE)
-                .for_each(|batch| {
-                    let world = world.clone();
-                    for scheduled_tick in batch {
-                        let pos = scheduled_tick.position;
-                        let block = world.get_block(&pos);
-                        if let Some(pumpkin_block) =
-                            world.block_registry.get_pumpkin_block(block.id)
-                        {
-                            pumpkin_block.on_scheduled_tick(OnScheduledTickArgs {
-                                world: &world,
-                                block,
-                                position: &pos,
-                            });
+            let run_block_tick = |world: &Arc<Self>, pos: BlockPos| {
+                let block = world.get_block(&pos);
+                if let Some(pumpkin_block) = world.block_registry.get_pumpkin_block(block.id) {
+                    pumpkin_block.on_scheduled_tick(OnScheduledTickArgs {
+                        world,
+                        block,
+                        position: &pos,
+                    });
+                }
+            };
+            if tick_data.block_ticks.len() < 64 {
+                for scheduled_tick in &tick_data.block_ticks {
+                    run_block_tick(self, scheduled_tick.position);
+                }
+            } else {
+                let world = self.clone();
+                tick_data
+                    .block_ticks
+                    .par_chunks(BATCH_SIZE)
+                    .for_each(|batch| {
+                        let world = world.clone();
+                        for scheduled_tick in batch {
+                            run_block_tick(&world, scheduled_tick.position);
                         }
-                    }
-                });
-        };
+                    });
+            }
+        }
 
-        // 2. Parallel Fluid Ticks via Rayon
-        {
+        // 2. Fluid Ticks (serial for small batches)
+        if !tick_data.fluid_ticks.is_empty() {
             pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickFluidScheduled);
             pumpkin_profiler::profile_count_add!(
                 pumpkin_profiler::CounterId::ScheduledFluidTicks,
                 tick_data.fluid_ticks.len()
             );
-            let world = self.clone();
-            tick_data
-                .fluid_ticks
-                .par_chunks(BATCH_SIZE)
-                .for_each(|batch| {
-                    let world = world.clone();
-                    for scheduled_tick in batch {
-                        let pos = scheduled_tick.position;
-                        let fluid = world.get_fluid(&pos);
-                        if let Some(pumpkin_fluid) =
-                            world.block_registry.get_pumpkin_fluid(fluid.id)
-                        {
-                            pumpkin_fluid.on_scheduled_tick(&world, fluid, &pos);
+            let run_fluid_tick = |world: &Arc<Self>, pos: BlockPos| {
+                let fluid = world.get_fluid(&pos);
+                if let Some(pumpkin_fluid) = world.block_registry.get_pumpkin_fluid(fluid.id) {
+                    pumpkin_fluid.on_scheduled_tick(world, fluid, &pos);
+                }
+            };
+            if tick_data.fluid_ticks.len() < 64 {
+                for scheduled_tick in &tick_data.fluid_ticks {
+                    run_fluid_tick(self, scheduled_tick.position);
+                }
+            } else {
+                let world = self.clone();
+                tick_data
+                    .fluid_ticks
+                    .par_chunks(BATCH_SIZE)
+                    .for_each(|batch| {
+                        let world = world.clone();
+                        for scheduled_tick in batch {
+                            run_fluid_tick(&world, scheduled_tick.position);
                         }
-                    }
-                });
-        };
+                    });
+            }
+        }
 
-        // 3. Parallel Random Ticks via Rayon
-        {
+        // 3. Random Ticks (reuses sampled `block_state_id` and skips Rayon for small counts)
+        if !tick_data.random_ticks.is_empty() {
             pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickRandom);
             pumpkin_profiler::profile_count_add!(
                 pumpkin_profiler::CounterId::RandomTicksExecuted,
                 tick_data.random_ticks.len()
             );
-            let world = self.clone();
-            tick_data
-                .random_ticks
-                .par_chunks(BATCH_SIZE)
-                .for_each(|batch| {
-                    let world = world.clone();
-                    for scheduled_tick in batch {
-                        let pos = scheduled_tick.position;
-                        let (block, fluid) =
-                            match (scheduled_tick.tick_block, scheduled_tick.tick_fluid) {
-                                (true, true) => {
-                                    let (b, f) = world.get_block_and_fluid(&pos);
-                                    (Some(b), Some(f))
-                                }
-                                (true, false) => (Some(world.get_block(&pos)), None),
-                                (false, true) => (None, Some(world.get_fluid(&pos))),
-                                (false, false) => (None, None),
-                            };
-
-                        if let Some(block) = block
-                            && let Some(pumpkin_block) =
-                                world.block_registry.get_pumpkin_block(block.id)
+            let run_random_tick =
+                |world: &Arc<Self>, scheduled_tick: &pumpkin_world::level::RandomTickSample| {
+                    let pos = scheduled_tick.position;
+                    let state_id = scheduled_tick.block_state_id;
+                    if scheduled_tick.tick_block {
+                        let block = state_id.to_block();
+                        if let Some(pumpkin_block) =
+                            world.block_registry.get_pumpkin_block(block.id)
                         {
                             pumpkin_block.random_tick(RandomTickArgs {
-                                world: &world,
+                                world,
                                 block,
                                 position: &pos,
                             });
                         }
-
-                        if let Some(fluid) = fluid
-                            && let Some(pumpkin_fluid) =
-                                world.block_registry.get_pumpkin_fluid(fluid.id)
+                    }
+                    if scheduled_tick.tick_fluid {
+                        let fluid = Fluid::from_state_id(state_id).unwrap_or(&Fluid::EMPTY);
+                        if let Some(pumpkin_fluid) =
+                            world.block_registry.get_pumpkin_fluid(fluid.id)
                         {
-                            pumpkin_fluid.random_tick(fluid, &world, &pos);
+                            pumpkin_fluid.random_tick(fluid, world, &pos);
                         }
                     }
-                });
-        };
+                };
+            if tick_data.random_ticks.len() < 64 {
+                for scheduled_tick in &tick_data.random_ticks {
+                    run_random_tick(self, scheduled_tick);
+                }
+            } else {
+                let world = self.clone();
+                tick_data
+                    .random_ticks
+                    .par_chunks(BATCH_SIZE)
+                    .for_each(|batch| {
+                        let world = world.clone();
+                        for scheduled_tick in batch {
+                            run_random_tick(&world, scheduled_tick);
+                        }
+                    });
+            }
+        }
 
         // 4. Calculate Spawn List (Sequential setup)
         let spawn_state = self.spawn_state.load();
@@ -7720,19 +7778,69 @@ impl World {
         pos: &BlockPos,
         changed_block: &Block,
     ) {
+        // Fast path for interior chunk blocks: all 4 neighbors and their 2nd-hop solid checks
+        // live in the same chunk and same Y-section, requiring 1 DashMap lookup + 1 RwLock read.
+        if self.is_in_build_limit(*pos) {
+            let (chunk_coord, rel) = pos.chunk_and_chunk_relative_position();
+            if (2..=13).contains(&rel.x) && (2..=13).contains(&rel.z) {
+                let found = self.level.read_chunk_sync(&chunk_coord, |chunk| {
+                    let mut to_update: [Option<BlockPos>; 4] = [None; 4];
+                    let mut count = 0usize;
+                    let y_off = rel.y - chunk.section.min_y;
+                    if y_off < 0 {
+                        return (to_update, count);
+                    }
+                    let section_idx = (y_off as usize) >> 4;
+                    let local_y = (y_off as usize) & 0xF;
+                    let sections = chunk
+                        .section
+                        .block_sections
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(section) = sections.get(section_idx) else {
+                        return (to_update, count);
+                    };
+                    for direction in BlockDirection::horizontal() {
+                        let off = direction.to_offset();
+                        let nx = (rel.x + off.x) as usize;
+                        let nz = (rel.z + off.z) as usize;
+                        let state = section.get(nx, local_y, nz).to_state();
+                        if state.id.to_block() == &Block::COMPARATOR {
+                            to_update[count] = Some(pos.offset(off));
+                            count += 1;
+                        } else if state.is_solid_block() {
+                            let nx2 = (rel.x + off.x * 2) as usize;
+                            let nz2 = (rel.z + off.z * 2) as usize;
+                            let second_state = section.get(nx2, local_y, nz2).to_state();
+                            if second_state.id.to_block() == &Block::COMPARATOR {
+                                to_update[count] = Some(pos.offset(off).offset(off));
+                                count += 1;
+                            }
+                        }
+                    }
+                    (to_update, count)
+                });
+                if let Some((to_update, count)) = found {
+                    for target in to_update.into_iter().take(count).flatten() {
+                        self.update_neighbor(&target, changed_block);
+                    }
+                }
+                return;
+            }
+        }
+
         for direction in BlockDirection::horizontal() {
             let mut relative_pos = pos.offset(direction.to_offset());
-            if self.is_loaded(&relative_pos) {
-                let state = self.get_block_state(&relative_pos);
-                if state.id.to_block() == &Block::COMPARATOR {
+            if let Some(state_id) = self.get_block_state_id_if_loaded(&relative_pos) {
+                let state = state_id.to_state();
+                if state_id.to_block() == &Block::COMPARATOR {
                     self.update_neighbor(&relative_pos, changed_block);
                 } else if state.is_solid_block() {
                     relative_pos = relative_pos.offset(direction.to_offset());
-                    if self.is_loaded(&relative_pos) {
-                        let second_state = self.get_block_state(&relative_pos);
-                        if second_state.id.to_block() == &Block::COMPARATOR {
-                            self.update_neighbor(&relative_pos, changed_block);
-                        }
+                    if let Some(second_id) = self.get_block_state_id_if_loaded(&relative_pos)
+                        && second_id.to_block() == &Block::COMPARATOR
+                    {
+                        self.update_neighbor(&relative_pos, changed_block);
                     }
                 }
             }
@@ -7748,7 +7856,57 @@ impl World {
             }
             be.clear_comparator_dirty();
             let pos = be.get_position();
-            // The list is a snapshot, so the chunk may be gone by now.
+            // Interior chunk fast path: read center block + all 4 neighbor directions under 1 lock.
+            if self.is_in_build_limit(pos) {
+                let (chunk_coord, rel) = pos.chunk_and_chunk_relative_position();
+                if (2..=13).contains(&rel.x) && (2..=13).contains(&rel.z) {
+                    let found = self.level.read_chunk_sync(&chunk_coord, |chunk| {
+                        let mut to_update: [Option<BlockPos>; 4] = [None; 4];
+                        let mut count = 0usize;
+                        let y_off = rel.y - chunk.section.min_y;
+                        if y_off < 0 {
+                            return None;
+                        }
+                        let section_idx = (y_off as usize) >> 4;
+                        let local_y = (y_off as usize) & 0xF;
+                        let sections = chunk
+                            .section
+                            .block_sections
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let section = sections.get(section_idx)?;
+                        let changed_block = section
+                            .get(rel.x as usize, local_y, rel.z as usize)
+                            .to_block();
+                        for direction in BlockDirection::horizontal() {
+                            let off = direction.to_offset();
+                            let nx = (rel.x + off.x) as usize;
+                            let nz = (rel.z + off.z) as usize;
+                            let state = section.get(nx, local_y, nz).to_state();
+                            if state.id.to_block() == &Block::COMPARATOR {
+                                to_update[count] = Some(pos.offset(off));
+                                count += 1;
+                            } else if state.is_solid_block() {
+                                let nx2 = (rel.x + off.x * 2) as usize;
+                                let nz2 = (rel.z + off.z * 2) as usize;
+                                let second_state = section.get(nx2, local_y, nz2).to_state();
+                                if second_state.id.to_block() == &Block::COMPARATOR {
+                                    to_update[count] = Some(pos.offset(off).offset(off));
+                                    count += 1;
+                                }
+                            }
+                        }
+                        Some((changed_block, to_update, count))
+                    });
+                    if let Some(Some((block, to_update, count))) = found {
+                        for target in to_update.into_iter().take(count).flatten() {
+                            self.update_neighbor(&target, block);
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Border/fallback path: chunk may have unloaded since the list snapshot.
             if let Some(state_id) = self.get_block_state_id_if_loaded(&pos) {
                 self.update_neighbour_for_output_signal(&pos, state_id.to_block());
             }

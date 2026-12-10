@@ -105,6 +105,17 @@ impl BlockEntity for HopperBlockEntity {
     fn tick(&self, world: &Arc<World>) {
         self.ticked_game_time
             .store(world.get_world_age(), Ordering::Relaxed);
+        // Vanilla `pushItemsTick`: atomic wrapping decrement floored at 0, move once it hits 0.
+        // Fast-path: when still on cooldown (> 1 before decrement), skip chunk/block lookup completely.
+        let previous = self
+            .cooldown_time
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.wrapping_sub(1).max(0))
+            })
+            .unwrap_or_else(|current| current);
+        if previous.wrapping_sub(1) > 0 {
+            return;
+        }
         // The block entity outlives its block by a tick when another Rayon worker replaces it,
         // so guard like `trial_spawner.rs::tick` does. One snapshot for id and state: a second
         // read could already be the replacement, and the pair would not belong together.
@@ -112,19 +123,8 @@ impl BlockEntity for HopperBlockEntity {
         let Some(properties) = hopper_properties(block.id, state.id) else {
             return;
         };
-        // Vanilla `pushItemsTick`: atomic wrapping decrement floored at 0, move once it hits 0.
-        let previous = self
-            .cooldown_time
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.wrapping_sub(1).max(0))
-            })
-            .unwrap_or_else(|current| current);
-        if previous.wrapping_sub(1) <= 0
-            && properties.enabled
-            && let Some(entity) = world.get_block_entity(&self.position)
-            && let Some(hopper) = entity.as_any().downcast_ref::<Self>()
-        {
-            hopper.try_move_items(properties, world);
+        if properties.enabled {
+            self.try_move_items(properties, world);
         }
     }
 
@@ -262,6 +262,15 @@ impl HopperBlockEntity {
     /// Vanilla `HopperBlockEntity.getBlockContainer`.
     fn get_block_container(world: &Arc<World>, pos: &BlockPos) -> Option<Arc<dyn Inventory>> {
         let (block, state) = world.get_block_and_state(pos);
+        Self::get_block_container_with_state(world, pos, block, state)
+    }
+
+    fn get_block_container_with_state(
+        world: &Arc<World>,
+        pos: &BlockPos,
+        block: &'static Block,
+        state: &'static pumpkin_data::BlockState,
+    ) -> Option<Arc<dyn Inventory>> {
         // `WorldlyContainerHolder`: the composter has no block entity.
         if block == &Block::COMPOSTER {
             return Some(ComposterBlock::get_container(state.id, world, pos));
@@ -287,6 +296,9 @@ impl HopperBlockEntity {
     /// Vanilla `HopperBlockEntity.getEntityContainer`: a random one of the container entities
     /// (chest boat, chest or hopper minecart) in the box around the point.
     fn get_entity_container(world: &World, x: f64, y: f64, z: f64) -> Option<Arc<dyn Inventory>> {
+        if world.entities.load().is_empty() {
+            return None;
+        }
         let search_box = BoundingBox::new(
             Vector3::new(x - 0.5, y - 0.5, z - 0.5),
             Vector3::new(x + 0.5, y + 0.5, z + 0.5),
@@ -324,9 +336,12 @@ impl HopperBlockEntity {
 
     /// Vanilla `isFullContainer`.
     fn is_full_container(container: &dyn Inventory, direction: BlockDirection) -> bool {
+        if !container.is_sided() {
+            return container.is_full();
+        }
         (0..Self::slot_count(container, direction)).all(|n| {
             let item = container.get_stack(Self::slot_at(container, direction, n));
-            item.item_count >= item.get_max_stack_size()
+            !item.is_empty() && item.item_count >= item.get_max_stack_size()
         })
     }
 
@@ -398,8 +413,9 @@ impl HopperBlockEntity {
         // Emptiness before the cooldown check, so a just inserted item isn't ejected this tick.
         let has_items = !self.is_empty();
         if self.cooldown_time.load(Ordering::Relaxed) <= 0 && state.enabled {
-            let mut success = has_items && self.eject_items(world, state.facing);
-            if !self.inventory_full() {
+            let ejected = has_items && self.eject_items(world, state.facing);
+            let mut success = ejected;
+            if ejected || !self.inventory_full() {
                 success |= self.suck_in_items(world);
             }
             if success {
@@ -424,7 +440,19 @@ impl HopperBlockEntity {
             return false;
         }
 
-        if let Some(container) = Self::get_container_at(world, pos_up) {
+        // Single block lookup reused for both block container check and open-top item pickup check.
+        let (up_block, up_state) = world.get_block_and_state(pos_up);
+        let container = Self::get_block_container_with_state(world, pos_up, up_block, up_state)
+            .or_else(|| {
+                Self::get_entity_container(
+                    world,
+                    f64::from(pos_up.0.x) + 0.5,
+                    f64::from(pos_up.0.y) + 0.5,
+                    f64::from(pos_up.0.z) + 0.5,
+                )
+            });
+
+        if let Some(container) = container {
             // An empty container has nothing to take, skip reading every slot.
             if container.is_empty() {
                 return false;
@@ -477,8 +505,10 @@ impl HopperBlockEntity {
             }
             return false;
         }
-        let (block, state) = world.get_block_and_state(pos_up);
-        if !state.is_full_cube() || block.has_tag(&tag::Block::MINECRAFT_DOES_NOT_BLOCK_HOPPERS) {
+        if (!up_state.is_full_cube()
+            || up_block.has_tag(&tag::Block::MINECRAFT_DOES_NOT_BLOCK_HOPPERS))
+            && !world.entities.load().is_empty()
+        {
             let entities = world.get_entities_at_box(&SUCK_AABB.at_pos(self.position));
             for entity_base in entities {
                 let Some(item_entity) = entity_base.get_item_entity() else {
@@ -590,20 +620,15 @@ impl HopperBlockEntity {
             let Some(one_item) = Self::take_one(self, slot, &item) else {
                 continue;
             };
-            if Self::add_item(
-                Some(self),
-                container.as_ref(),
-                one_item.clone(),
-                Some(opposite_dir),
-            )
-            .is_empty()
-            {
+            let leftover =
+                Self::add_item(Some(self), container.as_ref(), one_item, Some(opposite_dir));
+            if leftover.is_empty() {
                 return true;
             }
-            if let Some(leftover) = Self::put_back(self, slot, one_item) {
+            if let Some(dropped) = Self::put_back(self, slot, leftover) {
                 // Slot is someone else's now and full -> drop as an item entity, never void.
                 let pos = self.position.to_centered_f64();
-                world.scatter_stack(pos.x, pos.y, pos.z, leftover);
+                world.scatter_stack(pos.x, pos.y, pos.z, dropped);
             }
         }
         false
@@ -626,6 +651,34 @@ impl HopperBlockEntity {
         mut stack: ItemStack,
         direction: Option<BlockDirection>,
     ) -> ItemStack {
+        // Fast single-lock path for Hopper targets (preserves atomic `was_empty` + cooldown).
+        if let Some(hopper) = to.as_any().downcast_ref::<Self>() {
+            let max_count = hopper.get_max_count_per_stack();
+            let mut moved = false;
+            {
+                let mut items = hopper.write_items();
+                let was_empty = items.iter().all(ItemStack::is_empty);
+                for dst in items.iter_mut() {
+                    if stack.is_empty() {
+                        break;
+                    }
+                    if Self::merge_into_slot(dst, &mut stack, max_count) {
+                        moved = true;
+                    }
+                }
+                if moved && was_empty {
+                    hopper.set_cooldown_after_insert(from);
+                }
+            }
+            if moved {
+                hopper.mark_dirty();
+            }
+            return stack;
+        }
+        // Fast single-lock path for non-sided lock-backed targets (e.g. chests, double chests).
+        if !to.is_sided() && to.try_merge_stack(&mut stack).is_some() {
+            return stack;
+        }
         let face = direction.filter(|_| to.is_sided());
         let count = face.map_or_else(|| to.size(), |face| Self::slot_count(to, face));
         for n in 0..count {
@@ -726,6 +779,10 @@ impl Inventory for HopperBlockEntity {
     fn is_empty(&self) -> bool {
         let items = self.read_items();
         items.iter().all(ItemStack::is_empty)
+    }
+
+    fn is_full(&self) -> bool {
+        self.inventory_full()
     }
 
     fn get_stack(&self, slot: usize) -> ItemStack {

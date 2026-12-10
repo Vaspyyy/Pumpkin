@@ -15,6 +15,7 @@ impl LargeOakFoliagePlacer {
     #[expect(clippy::too_many_arguments)]
     pub fn generate<T: GenerationCache>(
         &self,
+        foliage_positions: &mut Vec<BlockPos>,
         chunk: &mut T,
         random: &mut RandomGenerator,
         node: &TreeNode,
@@ -22,12 +23,11 @@ impl LargeOakFoliagePlacer {
         radius: i32,
         offset: i32,
         foliage_provider: &BlockStateProvider,
-    ) -> Vec<BlockPos> {
-        let mut foliage_positions = Vec::new();
+    ) {
         for y in (offset - foliage_height..=offset).rev() {
             let radius = radius + i32::from(!(y == offset || y == offset - foliage_height));
             FoliagePlacer::generate_square(
-                &mut foliage_positions,
+                foliage_positions,
                 self,
                 chunk,
                 random,
@@ -38,7 +38,6 @@ impl LargeOakFoliagePlacer {
                 foliage_provider,
             );
         }
-        foliage_positions
     }
 
     #[must_use]

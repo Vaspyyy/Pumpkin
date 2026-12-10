@@ -13,6 +13,21 @@ pub trait Inventory: Send + Sync + Clearable {
 
     fn is_empty(&self) -> bool;
 
+    /// Returns `true` when every slot is filled to its item's max stack size.
+    /// Lock-backed inventories override this to inspect all slots under a single lock with zero clones.
+    fn is_full(&self) -> bool {
+        (0..self.size()).all(|slot| {
+            let item = self.get_stack(slot);
+            !item.is_empty() && item.item_count >= item.get_max_stack_size()
+        })
+    }
+
+    /// Fast single-lock merge for non-sided containers (e.g. chests, double chests).
+    /// Returns `Some(moved)` if handled directly, or `None` to fall back to per-slot insertion.
+    fn try_merge_stack(&self, _stack: &mut ItemStack) -> Option<bool> {
+        None
+    }
+
     fn get_stack(&self, slot: usize) -> ItemStack;
 
     fn remove_stack(&self, slot: usize) -> ItemStack;
