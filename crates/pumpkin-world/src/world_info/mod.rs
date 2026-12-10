@@ -619,6 +619,7 @@ impl LevelData {
         let mut data = Self::default(seed);
         let spawn_pos = generator.find_spawn_position();
         data.spawn_x = spawn_pos.0.x;
+        data.spawn_y = spawn_pos.0.y;
         data.spawn_z = spawn_pos.0.z;
         data
     }

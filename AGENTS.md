@@ -22,7 +22,7 @@ This repository is a **personal high-performance fork of Pumpkin** ("PunyPumpkin
 Only ~99 files out of ~3,200 diverge from upstream, isolated to these core subsystems:
 - **Profiler & harness:** `crates/pumpkin-profiler/`, `tools/pumpkin-prof-suite/`, `crates/pumpkin-core/src/command/commands/{perf,profiler}.rs`
 - **Entity islands, spatial index & AI:** `crates/pumpkin-core/src/entity/` (incremental `EntityIndex`, parallel audited islands, pooled collision/brain scratch)
-- **Worldgen (noise, aquifers, surface, structures):** `crates/pumpkin-world/src/generation/`, `crates/pumpkin-util/src/noise/` (flat density buffers, AVX2/FMA noise, pooled scratch, fast structure refs)
+- **Worldgen (continental terrain, noise, aquifers, surface, structures):** `crates/pumpkin-world/src/generation/` (`continental.rs` Epic Continental Overworld, flat density buffers, pooled scratch, fast structure refs), `crates/pumpkin-util/src/noise/` (AVX2/FMA noise)
 - **Starlight-style lighting:** `crates/pumpkin-world/src/lighting/{props,engine,runtime}.rs`
 - **Lazy-tombstone SWAR `BlockPalette` & Zero-DOM I/O:** `crates/pumpkin-world/src/chunk/palette.rs`, `crates/pumpkin-world/src/chunk/format/{anvil_stream,mod}.rs`, `crates/pumpkin-core/src/net/java/chunk_data/v1_18.rs` (default storage is `ChunkConfig::Pump`)
 - **Networking, VAES crypto, `libdeflate` & chunk-indexed `EntityTracker`:** `crates/pumpkin-protocol/src/{crypto,deflate,lib,java/*}.rs`, `crates/pumpkin-core/src/world/entity_tracker.rs`, `crates/pumpkin-core/src/net/java/mod.rs`

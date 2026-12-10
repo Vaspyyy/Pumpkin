@@ -397,7 +397,6 @@ pub fn hash_seed(seed: u64) -> i64 {
 #[cfg(test)]
 mod test {
     use pumpkin_data::{chunk::Biome, dimension::Dimension};
-    use serde::Deserialize;
 
     use crate::{
         ProtoChunk, chunk::palette::BIOME_NETWORK_MAX_BITS,
@@ -418,56 +417,32 @@ mod test {
     }
 
     #[test]
-    fn wide_area_surface() {
+    fn continental_overworld_biomes_are_deterministic() {
         use crate::generation::generator::{GeneratorInit, VanillaGenerator, WorldGenerator};
         use crate::generation::noise::router::multi_noise_sampler::MultiNoiseSampler;
         use pumpkin_util::world_seed::Seed;
-        #[derive(Deserialize)]
-        struct BiomeData {
-            x: i32,
-            z: i32,
-            data: Vec<(i32, i32, i32, u8)>,
-        }
 
-        let expected_data: Vec<BiomeData> =
-            include_json!("../../../../assets/tests/biome_no_blend_no_beard_0.json");
-
-        let seed = 0;
         let world_gen = WorldGenerator::Noise(Box::new(VanillaGenerator::new(
-            Seed(seed as u64),
+            Seed(42),
             Dimension::OVERWORLD,
         )));
         let WorldGenerator::Noise(generator) = &world_gen else {
             unreachable!()
         };
+        let terrain = generator
+            .continental
+            .as_ref()
+            .expect("overworld uses continental terrain");
 
-        for data in expected_data {
-            let chunk_x = data.x;
-            let chunk_z = data.z;
-
+        for (chunk_x, chunk_z) in [(0, 0), (16, -24), (-48, 32), (80, 80)] {
             let mut chunk = ProtoChunk::new(chunk_x, chunk_z, &world_gen);
-
             let mut multi_noise_sampler =
                 MultiNoiseSampler::generate(&generator.base_router.multi_noise);
-
             chunk.populate_biomes(generator, &mut multi_noise_sampler);
 
-            for (biome_x, biome_y, biome_z, biome_id) in data.data {
-                let calculated_biome = chunk.get_biome(biome_x, biome_y, biome_z);
-
-                assert_eq!(
-                    biome_id,
-                    calculated_biome.id,
-                    "Expected {:?} was {:?} at {},{},{} ({},{})",
-                    Biome::from_id(biome_id),
-                    calculated_biome,
-                    biome_x,
-                    biome_y,
-                    biome_z,
-                    data.x,
-                    data.z
-                );
-            }
+            let expected = terrain.sample_column(chunk_x * 16 + 2, chunk_z * 16 + 2);
+            let surface_biome = chunk.get_biome(chunk_x * 16 + 2, 120, chunk_z * 16 + 2);
+            assert_eq!(surface_biome.id, expected.biome_id);
         }
     }
 

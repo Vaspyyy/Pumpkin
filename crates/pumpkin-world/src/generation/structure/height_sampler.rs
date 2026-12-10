@@ -242,6 +242,12 @@ impl<'a> NoiseHeightSampler<'a> {
 
 impl HeightSampler for NoiseHeightSampler<'_> {
     fn estimate_height(&mut self, block_x: i32, block_z: i32) -> i32 {
+        if let Some(terrain) = &self.generator.continental {
+            return terrain
+                .surface_height(block_x, block_z)
+                .max(crate::generation::continental::SEA_LEVEL)
+                + 1;
+        }
         let key = (block_x, block_z);
         if let Some(&height) = self.heights.get(&key) {
             return height;
@@ -267,6 +273,9 @@ impl HeightSampler for NoiseHeightSampler<'_> {
     }
 
     fn estimate_ocean_floor_height(&mut self, block_x: i32, block_z: i32) -> i32 {
+        if let Some(terrain) = &self.generator.continental {
+            return terrain.surface_height(block_x, block_z) + 1;
+        }
         let key = (block_x, block_z);
         if let Some(&height) = self.ocean_floor_heights.get(&key) {
             return height;

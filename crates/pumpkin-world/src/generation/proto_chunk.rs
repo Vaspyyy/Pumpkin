@@ -945,15 +945,61 @@ impl ProtoChunk {
 
     pub fn step_to_biomes(&mut self, generator: &super::generator::VanillaGenerator) {
         debug_assert_eq!(self.stage, StagedChunkEnum::Empty);
-        let mut multi_noise_sampler =
-            MultiNoiseSampler::generate(&generator.base_router.multi_noise);
-        self.populate_biomes(generator, &mut multi_noise_sampler);
+        if let Some(terrain) = &generator.continental {
+            self.populate_continental_biomes(terrain);
+        } else {
+            let mut multi_noise_sampler =
+                MultiNoiseSampler::generate(&generator.base_router.multi_noise);
+            self.populate_biomes(generator, &mut multi_noise_sampler);
+        }
         self.stage = StagedChunkEnum::Biomes;
+    }
+
+    fn populate_continental_biomes(
+        &mut self,
+        terrain: &crate::generation::continental::ContinentalTerrain,
+    ) {
+        let start_block_x = chunk_pos::start_block_x(self.x);
+        let start_block_z = chunk_pos::start_block_z(self.z);
+        let min_y = i32::from(self.bottom_y());
+        let min_biome_y = biome_coords::from_block(min_y);
+        let biome_height = biome_coords::from_block(i32::from(self.height()));
+        let biomes_per_xz = biome_coords::from_block(CHUNK_DIM as i32);
+
+        for bx in 0..biomes_per_xz {
+            let world_x = start_block_x + biome_coords::to_block(bx) + 2;
+            for bz in 0..biomes_per_xz {
+                let world_z = start_block_z + biome_coords::to_block(bz) + 2;
+                let col = terrain.sample_column(world_x, world_z);
+                let cave_biome = if col.moisture > 0.30 {
+                    Some(Biome::LUSH_CAVES.id)
+                } else if col.moisture < -0.25 {
+                    Some(Biome::DRIPSTONE_CAVES.id)
+                } else {
+                    None
+                };
+                for by in 0..biome_height {
+                    let world_y = biome_coords::to_block(min_biome_y + by);
+                    let id = if world_y < 24 && world_y < col.surface_y - 16 {
+                        cave_biome.unwrap_or(col.biome_id)
+                    } else {
+                        col.biome_id
+                    };
+                    let idx = self.local_biome_pos_to_biome_index(bx, by, bz);
+                    self.flat_biome_map[idx] = id;
+                }
+            }
+        }
     }
 
     #[expect(clippy::too_many_lines)]
     pub fn step_to_noise(&mut self, generator: &super::generator::VanillaGenerator) {
         debug_assert_eq!(self.stage, StagedChunkEnum::StructureReferences);
+        if let Some(terrain) = &generator.continental {
+            self.populate_continental_noise(terrain);
+            self.stage = StagedChunkEnum::Noise;
+            return;
+        }
         let settings = generator.settings;
         let generation_shape = &settings.shape;
         let start_x = start_block_x(self.x);
@@ -1130,6 +1176,18 @@ impl ProtoChunk {
         surface_biomes: &SurfaceBiomeNeighborhood,
     ) {
         debug_assert_eq!(self.stage, StagedChunkEnum::Noise);
+        if let Some(terrain) = &generator.continental {
+            let start_x = start_block_x(self.x);
+            let start_z = start_block_z(self.z);
+            self.build_surface_continental(
+                terrain,
+                start_x,
+                start_z,
+                generator.settings.shape.min_y,
+            );
+            self.stage = StagedChunkEnum::Surface;
+            return;
+        }
         let generation_shape = &generator.settings.shape;
         let surface_config = SurfaceHeightSamplerBuilderOptions::new(
             generation_shape.min_y as i32,
@@ -1164,6 +1222,10 @@ impl ProtoChunk {
         generator: &super::generator::VanillaGenerator,
         multi_noise_sampler: &mut MultiNoiseSampler,
     ) {
+        if let Some(terrain) = &generator.continental {
+            self.populate_continental_biomes(terrain);
+            return;
+        }
         let start_block_x = start_block_x(self.x);
         let start_block_z = start_block_z(self.z);
 
@@ -1218,6 +1280,307 @@ impl ProtoChunk {
                                 );
                                 self.flat_biome_map[index] = biome.id;
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Populates terrain stone, oceans/rivers, heightmaps, and fast 3D underground dry caves
+    /// using the Epic Continental generator (Phase 8).
+    #[expect(clippy::too_many_lines)]
+    fn populate_continental_noise(
+        &mut self,
+        terrain: &crate::generation::continental::ContinentalTerrain,
+    ) {
+        use crate::generation::continental::{DEEP_LAVA_LEVEL, SEA_LEVEL};
+
+        let start_x = start_block_x(self.x);
+        let start_z = start_block_z(self.z);
+        let bottom_y = i32::from(self.bottom_y());
+        let chunk_height = i32::from(self.height());
+        let max_world_y = bottom_y + chunk_height - 1;
+
+        let stone_id = Block::STONE.default_state.id;
+        let water_id = Block::WATER.default_state.id;
+        let lava_id = Block::LAVA.default_state.id;
+        let lava_lum = Block::LAVA.default_state.luminance;
+
+        // 1. Sample 16x16 continental columns and determine vertical bounds.
+        let mut heights = [0i32; 256];
+        let mut is_water_col = [false; 256];
+        let mut max_surface_y = bottom_y;
+        let mut highest_non_air_y = bottom_y;
+
+        for local_z in 0..16i32 {
+            let wz = start_z + local_z;
+            for local_x in 0..16i32 {
+                let wx = start_x + local_x;
+                let col = terrain.sample_column(wx, wz);
+                let idx = (local_z * 16 + local_x) as usize;
+                let sy = col.surface_y.clamp(bottom_y, max_world_y);
+                heights[idx] = sy;
+                is_water_col[idx] = col.is_ocean || col.is_river;
+                if sy > max_surface_y {
+                    max_surface_y = sy;
+                }
+                let col_top = if sy < SEA_LEVEL { SEA_LEVEL } else { sy };
+                if col_top > highest_non_air_y {
+                    highest_non_air_y = col_top;
+                }
+            }
+        }
+
+        // Pre-allocate `flat_block_map` up to the highest solid/water section once.
+        let top_local_y = (highest_non_air_y - bottom_y).clamp(0, chunk_height - 1);
+        if Self::local_pos_to_block_index(15, top_local_y, 15) >= self.flat_block_map.len() {
+            self.reserve_block_section(top_local_y);
+        }
+
+        // 2. Sample 3D underground cave density on a 4x4x4 coarse grid ONLY below `max_surface_y - 4`.
+        // Reuses a per-thread scratch buffer for zero per-chunk heap allocations.
+        thread_local! {
+            static CAVE_GRID_SCRATCH: std::cell::RefCell<Vec<f32>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        let cave_max_y = (max_surface_y - 4).clamp(bottom_y, max_world_y);
+        let cave_span_y = (cave_max_y - bottom_y).max(0);
+        let cells_y = ((cave_span_y + 3) / 4).max(1) as usize;
+        let grid_y = cells_y + 1;
+        let grid_len = 5 * 5 * grid_y;
+
+        CAVE_GRID_SCRATCH.with(|cell| {
+            let mut cave_grid = cell.borrow_mut();
+            cave_grid.clear();
+            cave_grid.resize(grid_len, 1.0f32);
+
+            if cave_span_y > 4 {
+                for cz in 0..5usize {
+                    let wz = start_z + (cz as i32) * 4;
+                    for cx in 0..5usize {
+                        let wx = start_x + (cx as i32) * 4;
+                        let base = (cz * 5 + cx) * grid_y;
+                        for cy in 0..grid_y {
+                            let wy = bottom_y + (cy as i32) * 4;
+                            cave_grid[base + cy] = terrain.sample_cave_density(wx, wy, wz);
+                        }
+                    }
+                }
+            }
+
+            // 3. Fill each column: solid stone, carved dry interconnected caves + deep lava, and water.
+            for local_z in 0..16i32 {
+                let cz = (local_z >> 2) as usize;
+                let az = (local_z & 3) as f32 * 0.25;
+                for local_x in 0..16i32 {
+                    let cx = (local_x >> 2) as usize;
+                    let ax = (local_x & 3) as f32 * 0.25;
+                    let col_idx = (local_z * 16 + local_x) as usize;
+                    let surface_y = heights[col_idx];
+                    let margin = if is_water_col[col_idx] { 10 } else { 6 };
+                    let carve_top_y = (surface_y - margin).min(cave_max_y);
+
+                    let b00 = (cz * 5 + cx) * grid_y;
+                    let b10 = (cz * 5 + cx + 1) * grid_y;
+                    let b01 = ((cz + 1) * 5 + cx) * grid_y;
+                    let b11 = ((cz + 1) * 5 + cx + 1) * grid_y;
+
+                    // Fill solid rock & carved caves up to `surface_y`.
+                    for wy in bottom_y..=surface_y {
+                        let local_y = wy - bottom_y;
+                        let flat_idx = Self::local_pos_to_block_index(local_x, local_y, local_z);
+                        let carved = if wy > bottom_y + 4 && wy <= carve_top_y {
+                            let cy = ((local_y >> 2) as usize).min(cells_y - 1);
+                            let ay = (local_y & 3) as f32 * 0.25;
+                            let v00 = cave_grid[b00 + cy]
+                                + az * (cave_grid[b01 + cy] - cave_grid[b00 + cy]);
+                            let v01 = cave_grid[b00 + cy + 1]
+                                + az * (cave_grid[b01 + cy + 1] - cave_grid[b00 + cy + 1]);
+                            let v10 = cave_grid[b10 + cy]
+                                + az * (cave_grid[b11 + cy] - cave_grid[b10 + cy]);
+                            let v11 = cave_grid[b10 + cy + 1]
+                                + az * (cave_grid[b11 + cy + 1] - cave_grid[b10 + cy + 1]);
+                            let v0 = v00 + ax * (v10 - v00);
+                            let v1 = v01 + ax * (v11 - v01);
+                            (v0 + ay * (v1 - v0)) < 0.0
+                        } else {
+                            false
+                        };
+
+                        if carved {
+                            if wy < DEEP_LAVA_LEVEL {
+                                self.flat_block_map[flat_idx] = lava_id;
+                                if lava_lum != 0 {
+                                    self.mark_emissive_section((local_y as usize) >> 4);
+                                }
+                            }
+                        } else {
+                            self.flat_block_map[flat_idx] = stone_id;
+                        }
+                    }
+
+                    // Fill ocean/river water column up to SEA_LEVEL.
+                    if surface_y < SEA_LEVEL {
+                        let water_top = SEA_LEVEL.min(max_world_y);
+                        for wy in (surface_y + 1)..=water_top {
+                            let local_y = wy - bottom_y;
+                            let flat_idx =
+                                Self::local_pos_to_block_index(local_x, local_y, local_z);
+                            self.flat_block_map[flat_idx] = water_id;
+                        }
+                    }
+
+                    // Update all 4 heightmaps directly in O(1).
+                    let hm_index = Self::local_position_to_height_map_index(local_x, local_z);
+                    let top_inclusive = surface_y.max(SEA_LEVEL).min(max_world_y) as i16;
+                    let ocean_inclusive = surface_y as i16;
+                    self.flat_surface_height_map[hm_index] = top_inclusive;
+                    self.flat_ocean_floor_height_map[hm_index] = ocean_inclusive;
+                    self.flat_motion_blocking_height_map[hm_index] = top_inclusive;
+                    self.flat_motion_blocking_no_leaves_height_map[hm_index] = top_inclusive;
+                }
+            }
+        });
+    }
+
+    /// Slope-aware geological strata surface builder for the Epic Continental Overworld (Phase 8).
+    #[expect(clippy::too_many_lines)]
+    fn build_surface_continental(
+        &mut self,
+        terrain: &crate::generation::continental::ContinentalTerrain,
+        start_x: i32,
+        start_z: i32,
+        min_y: i8,
+    ) {
+        use crate::generation::continental::{ContinentalTerrain, fast_pos_hash};
+
+        let stone_id = Block::STONE.default_state.id;
+        let deepslate_id = Block::DEEPSLATE.default_state.id;
+        let bedrock_id = Block::BEDROCK.default_state.id;
+        let water_id = Block::WATER.default_state.id;
+        let lava_id = Block::LAVA.default_state.id;
+        let red_sand_id = Block::RED_SAND.default_state.id;
+
+        let min_y_i32 = i32::from(min_y);
+        let chunk_height = i32::from(self.height());
+        let max_world_y = min_y_i32 + chunk_height - 1;
+        let map_len = self.flat_block_map.len();
+
+        // Precompute 18x18 heights (chunk + 1-block border) for exact cross-chunk slope calculation.
+        let mut grid_h = [0i32; 18 * 18];
+        let mut cols = [None; 256];
+        for gz in 0..18i32 {
+            let wz = start_z + gz - 1;
+            for gx in 0..18i32 {
+                let wx = start_x + gx - 1;
+                let col = terrain.sample_column(wx, wz);
+                grid_h[(gz * 18 + gx) as usize] = col.surface_y;
+                if (1..=16).contains(&gx) && (1..=16).contains(&gz) {
+                    cols[((gz - 1) * 16 + (gx - 1)) as usize] = Some(col);
+                }
+            }
+        }
+
+        for local_z in 0..16i32 {
+            let z = start_z + local_z;
+            let gz = local_z + 1;
+            for local_x in 0..16i32 {
+                let x = start_x + local_x;
+                let gx = local_x + 1;
+                let Some(col) = cols[(local_z * 16 + local_x) as usize] else {
+                    continue;
+                };
+
+                let hx_neg = grid_h[(gz * 18 + gx - 1) as usize];
+                let hx_pos = grid_h[(gz * 18 + gx + 1) as usize];
+                let hz_neg = grid_h[((gz - 1) * 18 + gx) as usize];
+                let hz_pos = grid_h[((gz + 1) * 18 + gx) as usize];
+                let slope = ((hx_pos - hx_neg).abs().max((hz_pos - hz_neg).abs()) as f32) * 0.5;
+
+                let (top_id, under_id, deep_id, underwater_id, surface_depth, is_badlands) =
+                    ContinentalTerrain::surface_palette(&col, slope, x, z);
+
+                let top_block = self.top_block_height_exclusive(local_x, local_z);
+                let max_y = top_block.min(max_world_y);
+                if max_y < min_y_i32 {
+                    continue;
+                }
+
+                // 1. Paint top `surface_depth` solid stone blocks with slope-aware strata.
+                let mut submerged = false;
+                let mut stone_depth = 0u8;
+                for y in (min_y_i32..=max_y).rev() {
+                    let local_y = y - min_y_i32;
+                    let flat_idx = Self::local_pos_to_block_index(local_x, local_y, local_z);
+                    if flat_idx >= map_len {
+                        continue;
+                    }
+                    let state_id = self.flat_block_map[flat_idx];
+                    if state_id == BlockStateId::AIR {
+                        if stone_depth > 0 {
+                            break;
+                        }
+                        submerged = false;
+                        continue;
+                    }
+                    if state_id == water_id || state_id == lava_id {
+                        submerged = true;
+                        continue;
+                    }
+                    if state_id != stone_id {
+                        stone_depth += 1;
+                        if stone_depth >= surface_depth {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    stone_depth += 1;
+                    let replacement = if is_badlands {
+                        if stone_depth == 1 && y < 78 && slope < 1.3 {
+                            red_sand_id
+                        } else {
+                            ContinentalTerrain::badlands_strata_block(x, y, z)
+                        }
+                    } else if stone_depth == 1 {
+                        if submerged { underwater_id } else { top_id }
+                    } else if stone_depth == surface_depth {
+                        deep_id
+                    } else {
+                        under_id
+                    };
+
+                    if replacement != stone_id {
+                        self.flat_block_map[flat_idx] = replacement;
+                    }
+                    if stone_depth >= surface_depth {
+                        break;
+                    }
+                }
+
+                // 2. Fast deepslate transition (y <= 7) and bedrock floor (min_y..min_y+5).
+                let deep_top = max_y.min(7);
+                if deep_top >= min_y_i32 {
+                    for y in (min_y_i32..=deep_top).rev() {
+                        let local_y = y - min_y_i32;
+                        let flat_idx = Self::local_pos_to_block_index(local_x, local_y, local_z);
+                        if flat_idx >= map_len {
+                            continue;
+                        }
+                        let state_id = self.flat_block_map[flat_idx];
+                        if y <= min_y_i32 + 4
+                            && (y == min_y_i32
+                                || (fast_pos_hash(x, y, z) % 5) < (min_y_i32 + 5 - y) as u32)
+                        {
+                            self.flat_block_map[flat_idx] = bedrock_id;
+                            continue;
+                        }
+                        if state_id == stone_id
+                            && (y <= 0 || (fast_pos_hash(x, y, z) & 7) < (8 - y) as u32)
+                        {
+                            self.flat_block_map[flat_idx] = deepslate_id;
                         }
                     }
                 }
@@ -1687,6 +2050,10 @@ impl ProtoChunk {
         let min_y = self.bottom_y();
 
         let settings = generator.settings;
+        if let Some(terrain) = &generator.continental {
+            self.build_surface_continental(terrain, start_x, start_z, min_y);
+            return;
+        }
         // Phase 7 unchained: fast biome-LUT surface builder for Overworld (stone + sea_level 63),
         // skipping per-voxel CompiledSurfaceRule trees, Xoroshiro gradients, and noise ore veins.
         // Nether and End continue using CompiledSurfaceRule.

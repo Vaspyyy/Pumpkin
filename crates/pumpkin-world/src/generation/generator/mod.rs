@@ -165,6 +165,8 @@ pub struct VanillaGenerator {
     pub possible_biomes: FxHashSet<u16>,
     pub surface_height_cache:
         crate::generation::noise::router::surface_height_sampler::SharedSurfaceHeightCache,
+    /// Epic gigantic-scale ReTerraForged-inspired continental Overworld generator.
+    pub continental: Option<crate::generation::continental::ContinentalTerrain>,
 }
 
 impl VanillaGenerator {
@@ -215,6 +217,10 @@ impl VanillaGenerator {
 
     #[must_use]
     pub fn find_spawn_position(&self) -> pumpkin_util::math::position::BlockPos {
+        if let Some(terrain) = &self.continental {
+            let (x, y, z) = terrain.find_spawn_position();
+            return pumpkin_util::math::position::BlockPos::new(x, y, z);
+        }
         if self.settings.spawn_target.is_empty() {
             return pumpkin_util::math::position::BlockPos::ZERO;
         }
@@ -320,6 +326,9 @@ impl VanillaGenerator {
             crate::generation::structure::placement::GlobalStructureCache::new()
         };
 
+        let continental = (dimension == Dimension::OVERWORLD && biome_source.is_none())
+            .then(|| crate::generation::continental::ContinentalTerrain::new(seed.0));
+
         Self {
             random_config,
             base_router,
@@ -338,6 +347,7 @@ impl VanillaGenerator {
             possible_biomes,
             surface_height_cache:
                 crate::generation::noise::router::surface_height_sampler::SharedSurfaceHeightCache::new(),
+            continental,
         }
     }
 }
