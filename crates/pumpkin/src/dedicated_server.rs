@@ -11,6 +11,7 @@ use pumpkin_core::{
 };
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_util::text::{TextComponent, color::NamedColor};
+#[cfg(feature = "wasm-plugins")]
 use pumpkin_wasm_host::WasmPluginLoader;
 use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
 use tracing::{debug, info, warn};
@@ -113,11 +114,16 @@ pub async fn run(options: DedicatedServerOptions) {
     }
     print_support_links_and_warning();
 
-    let wasm_loader = Arc::new(WasmPluginLoader::new(
-        config.advanced.plugins.verify_signatures,
-    ));
-    let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
-    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![wasm_loader, native_wit_loader];
+    #[cfg(feature = "wasm-plugins")]
+    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = {
+        let wasm_loader = Arc::new(WasmPluginLoader::new(
+            config.advanced.plugins.verify_signatures,
+        ));
+        let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
+        vec![wasm_loader, native_wit_loader]
+    };
+    #[cfg(not(feature = "wasm-plugins"))]
+    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = Vec::new();
 
     let pumpkin_server = PumpkinServer::new(
         config.basic,

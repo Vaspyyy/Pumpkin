@@ -169,11 +169,28 @@ debug = true
 strip = false
 
 [profile.prof-fast]
-inherits = "release"
-lto = "thin"
-codegen-units = 16
-debug = true
+inherits = "dev"
+opt-level = 3
+debug = "line-tables-only"
+debug-assertions = false
+overflow-checks = false
+lto = "off"
+codegen-units = 64
+incremental = true
 strip = false
+
+# Keep heavy generated data & wasm-host crates fast to compile during prof-fast iteration
+[profile.prof-fast.package.pumpkin-data]
+opt-level = 2
+
+[profile.prof-fast.package.pumpkin-wasm-host]
+opt-level = 1
+
+[profile.prof-fast.package.pumpkin-wasm-host-v0_1]
+opt-level = 1
+
+[profile.prof-fast.package.pumpkin-wasm-host-v0_2]
+opt-level = 1
 
 # Maximum-speed local server build for this PC (use with RUSTFLAGS="-C target-cpu=native"):
 #   RUSTFLAGS="-C target-cpu=native" cargo build --profile release-native -p pumpkin
