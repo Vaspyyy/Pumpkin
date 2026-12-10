@@ -326,8 +326,12 @@ impl VanillaGenerator {
             crate::generation::structure::placement::GlobalStructureCache::new()
         };
 
-        let continental = (dimension == Dimension::OVERWORLD && biome_source.is_none())
-            .then(|| crate::generation::continental::ContinentalTerrain::new(seed.0));
+        let continental = (dimension == Dimension::OVERWORLD
+            && matches!(
+                biome_supplier,
+                crate::biome::ActiveBiomeSupplier::MultiNoise(_)
+            ))
+        .then(|| crate::generation::continental::ContinentalTerrain::new(seed.0));
 
         Self {
             random_config,
@@ -463,6 +467,28 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn vanilla_generator_overworld_worldgen_settings_enables_continental() {
+        let seed = Seed(12_345_678);
+        let wg = crate::world_info::WorldGenSettings::new(seed);
+        let overworld = wg
+            .dimensions
+            .get("minecraft:overworld")
+            .expect("overworld dimension entry");
+        let generator = VanillaGenerator::new_with_all_settings(
+            seed,
+            Dimension::OVERWORLD,
+            None,
+            overworld.generator.biome_source.as_ref(),
+            None,
+        );
+        let terrain = generator
+            .continental
+            .as_ref()
+            .expect("live server overworld with MultiNoise biome_source must enable continental");
+        assert_eq!(terrain.sample_column(-48, -48).surface_y, 77);
     }
 
     #[test]
