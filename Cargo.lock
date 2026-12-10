@@ -2979,6 +2979,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pumpkin-reterraforged"
+version = "0.1.0"
+
+[[package]]
 name = "pumpkin-scheduler"
 version = "0.2.2+26.3-26.63"
 dependencies = [
@@ -3125,6 +3129,7 @@ dependencies = [
  "pumpkin-data",
  "pumpkin-nbt",
  "pumpkin-profiler",
+ "pumpkin-reterraforged",
  "pumpkin-util",
  "rand 0.10.3",
  "rayon",

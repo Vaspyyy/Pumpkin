@@ -488,7 +488,7 @@ mod tests {
             .continental
             .as_ref()
             .expect("live server overworld with MultiNoise biome_source must enable continental");
-        assert_eq!(terrain.sample_column(-48, -48).surface_y, 77);
+        assert_eq!(terrain.sample_column(-48, -48).surface_y, 82);
     }
 
     #[test]

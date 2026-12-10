@@ -975,9 +975,9 @@ impl ProtoChunk {
             for bz in 0..biomes_per_xz {
                 let world_z = start_block_z + biome_coords::to_block(bz) + 2;
                 let col = terrain.sample_column(world_x, world_z);
-                let cave_biome = if col.moisture > 0.30 {
+                let cave_biome = if col.moisture > 0.65 {
                     Some(Biome::LUSH_CAVES.id)
-                } else if col.moisture < -0.25 {
+                } else if col.moisture < 0.35 {
                     Some(Biome::DRIPSTONE_CAVES.id)
                 } else {
                     None
@@ -1311,18 +1311,20 @@ impl ProtoChunk {
         let lava_id = Block::LAVA.default_state.id;
         let lava_lum = Block::LAVA.default_state.luminance;
 
-        // 1. Sample 16x16 continental columns and determine vertical bounds.
+        // 1. Sample 16x16 ReTerraForged columns with a single tile lookup (zero heap alloc via TLS).
+        thread_local! {
+            static COL_SCRATCH: std::cell::RefCell<Vec<crate::generation::continental::ColumnSample>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
         let mut heights = [0i32; 256];
         let mut is_water_col = [false; 256];
         let mut max_surface_y = bottom_y;
         let mut highest_non_air_y = bottom_y;
 
-        for local_z in 0..16i32 {
-            let wz = start_z + local_z;
-            for local_x in 0..16i32 {
-                let wx = start_x + local_x;
-                let col = terrain.sample_column(wx, wz);
-                let idx = (local_z * 16 + local_x) as usize;
+        COL_SCRATCH.with(|cell| {
+            let mut cols = cell.borrow_mut();
+            terrain.fill_chunk_columns(self.x, self.z, &mut cols);
+            for (idx, col) in cols.iter().enumerate() {
                 let sy = col.surface_y.clamp(bottom_y, max_world_y);
                 heights[idx] = sy;
                 is_water_col[idx] = col.is_ocean || col.is_river;
@@ -1334,7 +1336,7 @@ impl ProtoChunk {
                     highest_non_air_y = col_top;
                 }
             }
-        }
+        });
 
         // Pre-allocate `flat_block_map` up to the highest solid/water section once.
         let top_local_y = (highest_non_air_y - bottom_y).clamp(0, chunk_height - 1);
@@ -1368,7 +1370,8 @@ impl ProtoChunk {
                         let base = (cz * 5 + cx) * grid_y;
                         for cy in 0..grid_y {
                             let wy = bottom_y + (cy as i32) * 4;
-                            cave_grid[base + cy] = terrain.sample_cave_density(wx, wy, wz);
+                            cave_grid[base + cy] =
+                                terrain.sample_cave_density(wx, wy, wz, max_surface_y);
                         }
                     }
                 }
@@ -1449,7 +1452,7 @@ impl ProtoChunk {
         });
     }
 
-    /// Slope-aware geological strata surface builder for the Epic Continental Overworld (Phase 8).
+    /// `ReTerraForged` 0.0.36 geological strata & eroded cliff surface builder.
     #[expect(clippy::too_many_lines)]
     fn build_surface_continental(
         &mut self,
@@ -1458,53 +1461,43 @@ impl ProtoChunk {
         start_z: i32,
         min_y: i8,
     ) {
-        use crate::generation::continental::{ContinentalTerrain, fast_pos_hash};
+        use crate::generation::continental::fast_pos_hash;
 
         let stone_id = Block::STONE.default_state.id;
         let deepslate_id = Block::DEEPSLATE.default_state.id;
         let bedrock_id = Block::BEDROCK.default_state.id;
         let water_id = Block::WATER.default_state.id;
         let lava_id = Block::LAVA.default_state.id;
-        let red_sand_id = Block::RED_SAND.default_state.id;
+        let snow_layer_id = Block::SNOW.default_state.id;
 
         let min_y_i32 = i32::from(min_y);
         let chunk_height = i32::from(self.height());
         let max_world_y = min_y_i32 + chunk_height - 1;
-        let map_len = self.flat_block_map.len();
 
-        // Precompute 18x18 heights (chunk + 1-block border) for exact cross-chunk slope calculation.
-        let mut grid_h = [0i32; 18 * 18];
-        let mut cols = [None; 256];
-        for gz in 0..18i32 {
-            let wz = start_z + gz - 1;
-            for gx in 0..18i32 {
-                let wx = start_x + gx - 1;
-                let col = terrain.sample_column(wx, wz);
-                grid_h[(gz * 18 + gx) as usize] = col.surface_y;
-                if (1..=16).contains(&gx) && (1..=16).contains(&gz) {
-                    cols[((gz - 1) * 16 + (gx - 1)) as usize] = Some(col);
-                }
+        // Fetch all 256 post-erosion columns with a single tile cache lookup.
+        let mut cols = Vec::with_capacity(256);
+        terrain.fill_chunk_columns(self.x, self.z, &mut cols);
+
+        // Ensure snow layers placed at `surface_y + 1` have an allocated section.
+        let max_snow_y = cols
+            .iter()
+            .filter(|c| c.rtf.has_snow && c.rtf.snow_layers > 0)
+            .map(|c| (c.surface_y + 1).min(max_world_y))
+            .max();
+        if let Some(top_snow_y) = max_snow_y {
+            let local_y = (top_snow_y - min_y_i32).clamp(0, chunk_height - 1);
+            if Self::local_pos_to_block_index(15, local_y, 15) >= self.flat_block_map.len() {
+                self.reserve_block_section(local_y);
             }
         }
+        let map_len = self.flat_block_map.len();
 
         for local_z in 0..16i32 {
             let z = start_z + local_z;
-            let gz = local_z + 1;
             for local_x in 0..16i32 {
                 let x = start_x + local_x;
-                let gx = local_x + 1;
-                let Some(col) = cols[(local_z * 16 + local_x) as usize] else {
-                    continue;
-                };
-
-                let hx_neg = grid_h[(gz * 18 + gx - 1) as usize];
-                let hx_pos = grid_h[(gz * 18 + gx + 1) as usize];
-                let hz_neg = grid_h[((gz - 1) * 18 + gx) as usize];
-                let hz_pos = grid_h[((gz + 1) * 18 + gx) as usize];
-                let slope = ((hx_pos - hx_neg).abs().max((hz_pos - hz_neg).abs()) as f32) * 0.5;
-
-                let (top_id, under_id, deep_id, underwater_id, surface_depth, is_badlands) =
-                    ContinentalTerrain::surface_palette(&col, slope, x, z);
+                let col = cols[(local_z * 16 + local_x) as usize];
+                let surf = terrain.surface_blocks(&col, x, z);
 
                 let top_block = self.top_block_height_exclusive(local_x, local_z);
                 let max_y = top_block.min(max_world_y);
@@ -1512,9 +1505,10 @@ impl ProtoChunk {
                     continue;
                 }
 
-                // 1. Paint top `surface_depth` solid stone blocks with slope-aware strata.
+                // 1. Paint top `surface_depth` solid stone blocks with ReTerraForged surface & strata.
                 let mut submerged = false;
                 let mut stone_depth = 0u8;
+                let mut placed_top_y: Option<i32> = None;
                 for y in (min_y_i32..=max_y).rev() {
                     let local_y = y - min_y_i32;
                     let flat_idx = Self::local_pos_to_block_index(local_x, local_y, local_z);
@@ -1535,32 +1529,47 @@ impl ProtoChunk {
                     }
                     if state_id != stone_id {
                         stone_depth += 1;
-                        if stone_depth >= surface_depth {
+                        if stone_depth >= surf.surface_depth {
                             break;
                         }
                         continue;
                     }
 
                     stone_depth += 1;
-                    let replacement = if is_badlands {
-                        if stone_depth == 1 && y < 78 && slope < 1.3 {
-                            red_sand_id
-                        } else {
-                            ContinentalTerrain::badlands_strata_block(x, y, z)
-                        }
+                    if stone_depth == 1 && !submerged {
+                        placed_top_y = Some(y);
+                    }
+                    let replacement = if surf.use_strata_rock {
+                        terrain.rock_block_at(x, y, z, col.surface_y, col.rtf.terrain)
                     } else if stone_depth == 1 {
-                        if submerged { underwater_id } else { top_id }
-                    } else if stone_depth == surface_depth {
-                        deep_id
+                        if submerged {
+                            surf.underwater_id
+                        } else {
+                            surf.top_id
+                        }
+                    } else if stone_depth == surf.surface_depth {
+                        surf.deep_id
                     } else {
-                        under_id
+                        surf.under_id
                     };
 
                     if replacement != stone_id {
                         self.flat_block_map[flat_idx] = replacement;
                     }
-                    if stone_depth >= surface_depth {
+                    if stone_depth >= surf.surface_depth {
                         break;
+                    }
+                }
+
+                // Optional natural snow blanket on cold/alpine slopes (stripped off steep cliffs).
+                if surf.place_snow_layer
+                    && let Some(ty) = placed_top_y
+                    && ty < max_world_y
+                {
+                    let above_local = ty + 1 - min_y_i32;
+                    let above_idx = Self::local_pos_to_block_index(local_x, above_local, local_z);
+                    if above_idx < map_len && self.flat_block_map[above_idx] == BlockStateId::AIR {
+                        self.flat_block_map[above_idx] = snow_layer_id;
                     }
                 }
 

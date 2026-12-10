@@ -4637,7 +4637,7 @@ impl World {
         // Vanilla clients silently ignore unknown play custom_payload channels.
         if self.dimension == Dimension::OVERWORLD && !self.is_flat() {
             let mut payload = [0u8; 17];
-            payload[0] = 1;
+            payload[0] = 2; // v2: shared pure-Rust ReTerraForged 0.0.36 Titanic 1,024-tall engine
             payload[1..9].copy_from_slice(&self.level.seed.0.to_le_bytes());
             payload[9..13].copy_from_slice(&self.dimension.min_y.to_le_bytes());
             payload[13..17].copy_from_slice(&self.dimension.height.to_le_bytes());

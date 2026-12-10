@@ -1,0 +1,11 @@
+[package]
+name = "pumpkin-reterraforged"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+description = "Pure-Rust port of ReTerraForged 0.0.36 Overworld terrain, rivers, climate, hydraulic erosion, and strata shared by PunyPumpkin and Horizon Client."
+
+[dependencies]
+
+[lints]
+workspace = true
