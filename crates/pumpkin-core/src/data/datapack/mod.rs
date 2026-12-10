@@ -278,31 +278,34 @@ impl DatapackManager {
         let mut all_damage_type_defs: HashMap<String, DamageTypeDefinition> = HashMap::new();
         let mut all_loot_tables: HashMap<String, Arc<DynamicLootTable>> = HashMap::new();
 
-        // Embedded test instances are compile-time constants and always load,
-        // so on-disk packs can override them by id.
-        let embedded_count = test_loader::load_embedded_test_instances(&mut all_test_instances);
-        if embedded_count > 0 {
-            info!("Loaded {embedded_count} embedded test instance(s)");
-        }
-        let (embedded_ints, embedded_floats) =
-            context_provider_loader::load_embedded_context_providers(
-                &mut all_context_int_providers,
-                &mut all_context_float_providers,
-            );
-        if embedded_ints > 0 || embedded_floats > 0 {
-            info!(
-                "Loaded {embedded_ints} int and {embedded_floats} float embedded context provider(s)"
-            );
-        }
         let mut all_dynamic_registries: HashMap<String, HashMap<String, RegistryEntryData>> =
             HashMap::new();
-        let environment_count = test_loader::load_test_environments(
-            all_dynamic_registries
-                .entry("minecraft:test_environment".to_string())
-                .or_default(),
-        );
-        if environment_count > 0 {
-            info!("Loaded {environment_count} environment(s)");
+        // Embedded GameTest fixtures only load when built with `--features gametest` (or under
+        // unit tests) so normal dedicated server startup skips parsing 239 test JSON files.
+        #[cfg(any(feature = "gametest", test))]
+        {
+            let embedded_count = test_loader::load_embedded_test_instances(&mut all_test_instances);
+            if embedded_count > 0 {
+                info!("Loaded {embedded_count} embedded test instance(s)");
+            }
+            let (embedded_ints, embedded_floats) =
+                context_provider_loader::load_embedded_context_providers(
+                    &mut all_context_int_providers,
+                    &mut all_context_float_providers,
+                );
+            if embedded_ints > 0 || embedded_floats > 0 {
+                info!(
+                    "Loaded {embedded_ints} int and {embedded_floats} float embedded context provider(s)"
+                );
+            }
+            let environment_count = test_loader::load_test_environments(
+                all_dynamic_registries
+                    .entry("minecraft:test_environment".to_string())
+                    .or_default(),
+            );
+            if environment_count > 0 {
+                info!("Loaded {environment_count} environment(s)");
+            }
         }
         let mut all_trade_registry = TradeRegistry::new();
         let mut all_advancements: HashMap<

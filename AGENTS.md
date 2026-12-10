@@ -11,12 +11,12 @@ This repository is a **personal high-performance fork of Pumpkin** ("PunyPumpkin
 - **Target machine:** 16 logical CPUs (AMD Zen with `avx2`, `fma`, `aes`, `vaes`), **64 GB DDR4**.
 - **RAM is abundant:** Freely trade memory for CPU throughput, zero-allocation TLS scratch pools, LUTs, and large caches (e.g., `encoded_chunk_cache` retains up to `32,768` entries).
 - **Measure everything:** Use the built-in profiler crate (`crates/pumpkin-profiler/`) and the 9-scenario benchmark + micro-benchmark harness (`tools/pumpkin-prof-suite/`). Historical A/B logs and architecture notes live in `PERFORMANCE_OVERHAUL_CHECKLIST.md`.
-  - Fast A/B profiling build (incremental, `lto="off"`, skips `wasm-plugins` for ~10-20s edits):
-    - `cargo build --profile prof-fast -p pumpkin --no-default-features`
+  - Fast A/B profiling build (incremental, `lto="off"`, lean Java-only default without `wasm-plugins` or `gametest`, ~10-13s edits):
+    - `cargo build --profile prof-fast -p pumpkin`
     - `cargo build --profile prof-fast -p pumpkin-prof-suite`
   - Run suite: `./target/prof-fast/pumpkin-prof-suite --out <dir>`
-  - Production server build for this PC (with Wasm plugins + Fat LTO + native Zen AVX2/FMA/VAES): `RUSTFLAGS="-C target-cpu=native" cargo build --profile release-native -p pumpkin`
-  - Built-in GameTests: `cargo run --bin pumpkin -- --tests "pumpkin:redstone_*"` (always run from a scratch directory so world files stay out of the repo)
+  - Production server build for this PC (Fat LTO + native Zen AVX2/FMA/VAES; add `--features wasm-plugins` if needed): `RUSTFLAGS="-C target-cpu=native" cargo build --profile release-native -p pumpkin`
+  - Built-in GameTests: `cargo run --bin pumpkin --features gametest -- --tests "pumpkin:redstone_*"` (always run from a scratch directory so world files stay out of the repo)
 
 ### Diverged Engine Subsystems (~3% of repo; keep ours during merges)
 Only ~99 files out of ~3,200 diverge from upstream, isolated to these core subsystems:

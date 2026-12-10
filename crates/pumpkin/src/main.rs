@@ -38,6 +38,7 @@ use pumpkin_util::text::{
 use tracing::warn;
 
 mod dedicated_server;
+#[cfg(feature = "gametest")]
 mod game_test_server;
 
 static MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
@@ -90,11 +91,19 @@ fn main() {
 
         match command {
             StartupCommand::DedicatedServer(options) => dedicated_server::run(options).await,
+            #[cfg(feature = "gametest")]
             StartupCommand::GameTestServer(options) => {
                 if let Err(error) = game_test_server::run(options).await {
                     tracing::error!("{error}");
                     exit(1);
                 }
+            }
+            #[cfg(not(feature = "gametest"))]
+            StartupCommand::GameTestServer(_) => {
+                tracing::error!(
+                    "GameTest server support is disabled in this build; rebuild with `--features gametest`"
+                );
+                exit(1);
             }
         }
     });

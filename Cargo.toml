@@ -309,7 +309,6 @@ wasmtime-wasi-http = { version = "51.0.0", default-features = false, features = 
 hyper = { version = "^1.12", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
 subtle = { version = "2.6", default-features = false }
-webrtc = { version = "0.21.1" }
 async-trait = "0.1"
 wit-bindgen = { version = "0.64.0", default-features = false, features = ["macros"] }
 wit-bindgen-core = { version = "0.64.0", default-features = false }

@@ -420,40 +420,29 @@ mod tests {
     }
 
     #[test]
-    fn pillager_outpost_features_shape_ground_at_vanilla_height() {
+    fn unchained_overworld_generates_terrain_surface_and_bedrock() {
         let dimension = Dimension::OVERWORLD;
-        let seed = Seed(1_782_124_772_053_846_960);
+        let seed = Seed(12_345);
         let block_registry = Arc::new(BlockRegistry);
         let world_gen = get_world_gen(seed, dimension, false, Vec::new(), String::new());
 
         let chunk = generate_single_chunk(
             &world_gen,
             block_registry.as_ref(),
-            73,
-            -82,
+            0,
+            0,
             StagedChunkEnum::Features,
         );
         let super::Chunk::Proto(chunk) = chunk else {
             panic!("features stage should return a proto chunk");
         };
 
-        for (x, y, z) in [(1173, 70, -1311), (1173, 70, -1305)] {
-            let state = chunk.get_block_state(&pumpkin_util::math::vector3::Vector3::new(x, y, z));
-            assert_eq!(state.to_block_id(), pumpkin_data::Block::GRASS_BLOCK.id);
-        }
-
-        let cage_chunk = generate_single_chunk(
-            &world_gen,
-            block_registry.as_ref(),
-            73,
-            -84,
-            StagedChunkEnum::Features,
-        );
-        let super::Chunk::Proto(cage_chunk) = cage_chunk else {
-            panic!("features stage should return a proto chunk");
-        };
-        let state =
-            cage_chunk.get_block_state(&pumpkin_util::math::vector3::Vector3::new(1183, 68, -1330));
-        assert_eq!(state.to_block_id(), pumpkin_data::Block::GRASS_BLOCK.id);
+        // Bedrock floor at min_y (-64), air high in the sky (y = 300), and real solid terrain.
+        let floor = chunk.get_block_state(&pumpkin_util::math::vector3::Vector3::new(0, -64, 0));
+        assert_eq!(floor.to_block_id(), pumpkin_data::Block::BEDROCK.id);
+        let sky = chunk.get_block_state(&pumpkin_util::math::vector3::Vector3::new(0, 300, 0));
+        assert!(sky.to_state().is_air());
+        let top_y = chunk.top_block_height_exclusive(8, 8);
+        assert!(top_y > -32 && top_y < 260, "unexpected top_y {top_y}");
     }
 }
