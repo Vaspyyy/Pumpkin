@@ -71,12 +71,22 @@ pub enum OutgoingPacket {
         data: Bytes,
         completion: Option<Completion>,
     },
+    /// Already length-prefixed and (if applicable) compressed wire bytes.
+    PreFramed { frame: Bytes, raw_len: usize },
+    /// Coalesced tick batch delivered in a single channel wakeup.
+    Batch(Vec<Self>),
     /// End-of-tick barrier (`Connection.flushChannel`).
     Flush,
 }
 
+enum FramePayload {
+    Raw(Bytes),
+    PreFramed(Bytes),
+}
+
 struct FramePacket {
-    data: Bytes,
+    payload: FramePayload,
+    raw_len: usize,
     completion: Option<Completion>,
 }
 
@@ -86,6 +96,10 @@ impl OutgoingPacket {
             data,
             completion: None,
         }
+    }
+
+    pub const fn pre_framed(frame: Bytes, raw_len: usize) -> Self {
+        Self::PreFramed { frame, raw_len }
     }
 
     pub const fn high_priority(data: Bytes, completion: oneshot::Sender<()>) -> Self {
@@ -102,6 +116,16 @@ impl OutgoingPacket {
         }
     }
 
+    pub const fn can_coalesce(&self) -> bool {
+        matches!(
+            self,
+            Self::Data {
+                completion: None,
+                ..
+            } | Self::PreFramed { .. }
+        )
+    }
+
     fn ingest(self, flush_request: &mut FlushRequest, packets: &mut VecDeque<FramePacket>) {
         match self {
             Self::Flush => *flush_request = flush_request.merge(FlushRequest::Always),
@@ -111,7 +135,25 @@ impl OutgoingPacket {
                     // off-tick sends flush at once -> mid-tick ones wait for `Flush`.
                     Some(Completion::Framed(_)) | None => FlushRequest::IfNotSuspended,
                 });
-                packets.push_back(FramePacket { data, completion });
+                let raw_len = data.len();
+                packets.push_back(FramePacket {
+                    payload: FramePayload::Raw(data),
+                    raw_len,
+                    completion,
+                });
+            }
+            Self::PreFramed { frame, raw_len } => {
+                *flush_request = flush_request.merge(FlushRequest::IfNotSuspended);
+                packets.push_back(FramePacket {
+                    payload: FramePayload::PreFramed(frame),
+                    raw_len,
+                    completion: None,
+                });
+            }
+            Self::Batch(batch) => {
+                for packet in batch {
+                    packet.ingest(flush_request, packets);
+                }
             }
         }
     }
@@ -123,7 +165,7 @@ fn take_frame_batch(packets: &mut VecDeque<FramePacket>) -> Vec<FramePacket> {
     let mut data_len = 0usize;
 
     while let Some(packet) = packets.pop_front() {
-        let next_len = data_len.saturating_add(packet.data.len());
+        let next_len = data_len.saturating_add(packet.raw_len);
         if !batch.is_empty() && next_len > MAX_FRAME_BATCH_DATA_SIZE {
             packets.push_front(packet);
             break;
@@ -140,12 +182,20 @@ fn frame_packet_batch<W: AsyncWrite + Unpin>(
     mut writer: TCPNetworkEncoder<W>,
     batch: &[FramePacket],
 ) -> (TCPNetworkEncoder<W>, Vec<u8>, Option<PacketEncodeError>) {
-    let mut frame = Vec::new();
+    pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NetOutboundFrameBatch);
+    let mut frame = writer.take_frame_scratch();
     let mut frame_err = None;
     for packet in batch {
-        if let Err(err) = writer.frame_packet(&packet.data, &mut frame) {
-            frame_err = Some(err);
-            break;
+        match &packet.payload {
+            FramePayload::Raw(data) => {
+                if let Err(err) = writer.frame_packet(data, &mut frame) {
+                    frame_err = Some(err);
+                    break;
+                }
+            }
+            FramePayload::PreFramed(framed) => {
+                frame.extend_from_slice(framed);
+            }
         }
     }
     (writer, frame, frame_err)
@@ -164,11 +214,13 @@ async fn frame_batch_maybe_offload<W: AsyncWrite + Unpin + Send + 'static>(
     ),
     tokio::task::JoinError,
 > {
-    let needs_offload = packet_batch
-        .iter()
-        .any(|packet| writer.is_compressing_packet(&packet.data));
+    let needs_offload = packet_batch.iter().any(|packet| match &packet.payload {
+        FramePayload::Raw(data) => writer.is_compressing_packet(data),
+        FramePayload::PreFramed(_) => false,
+    });
 
     if needs_offload {
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::NetOutboundSpawnBlocking);
         tokio::task::spawn_blocking(move || {
             let (writer, frame, frame_err) = frame_packet_batch(writer, &packet_batch);
             (writer, packet_batch, frame, frame_err)
@@ -312,13 +364,14 @@ fn drain_until_barrier(
     first: OutgoingPacket,
     packet_receiver: &mut UnboundedReceiver<OutgoingPacket>,
 ) -> (FlushRequest, VecDeque<FramePacket>, bool) {
+    pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::NetOutboundWriterWakeups);
     let mut flush_request = FlushRequest::None;
     let mut packets = VecDeque::new();
     let mut disconnected = false;
     match first {
         OutgoingPacket::Flush => flush_request = FlushRequest::Always,
-        data @ OutgoingPacket::Data { .. } => {
-            data.ingest(&mut flush_request, &mut packets);
+        other => {
+            other.ingest(&mut flush_request, &mut packets);
             loop {
                 match packet_receiver.try_recv() {
                     Ok(OutgoingPacket::Flush) => {
@@ -372,8 +425,9 @@ async fn write_queued_frames<W: AsyncWrite + Unpin + Send + 'static>(
             }
             return None;
         }
+        writer.return_frame_scratch(frame);
 
-        let written_bytes: usize = returned_batch.iter().map(|packet| packet.data.len()).sum();
+        let written_bytes: usize = returned_batch.iter().map(|packet| packet.raw_len).sum();
         decrement_pending_bytes(&ctx.pending_bytes, written_bytes);
 
         // The frame is in the `BufWriter`

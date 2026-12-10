@@ -20,6 +20,7 @@ members = [
     "crates/pumpkin-plugin-api-v0_2",
     "crates/pumpkin-plugin-runtime",
     "crates/pumpkin-plugin-utils",
+    "crates/pumpkin-profiler",
     "crates/pumpkin-protocol",
     "crates/pumpkin-util",
     "crates/pumpkin-wasm-host",
@@ -30,6 +31,7 @@ members = [
     "tools/pumpkin-codegen",
     "tools/pumpkin-fuzzer",
     "tools/pumpkin-headless-client-bot",
+    "tools/pumpkin-prof-suite",
 ]
 
 # [workspace.lints.rust]
@@ -166,6 +168,13 @@ inherits = "release"
 debug = true
 strip = false
 
+[profile.prof-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+debug = true
+strip = false
+
 [profile.dev]
 debug = false
 
@@ -209,6 +218,7 @@ libc = { version = "0.2", default-features = false }
 libloading = { version = "0.9", default-features = false, features = ["std"] }
 lz4-java-wrc = { version = "0.2.0", default-features = false, features = ["lz4_flex"] }
 md5 = { version = "0.8", default-features = false }
+mimalloc = { version = "0.1", default-features = false }
 num-traits = { version = "0.2", default-features = false, features = ["std"] }
 p384 = { version = "0.14.0", default-features = false, features = ["std", "arithmetic", "pkcs8"] }
 phf = { version = "0.14.0", default-features = false, features = ["std"] }
@@ -227,6 +237,7 @@ pumpkin-native-wit = { path = "crates/pumpkin-native-wit", default-features = fa
 pumpkin-native-wit-macro = { path = "crates/pumpkin-native-wit-macro", default-features = false }
 pumpkin-plugin-api = { path = "crates/pumpkin-plugin-api", default-features = false }
 pumpkin-plugin-runtime = { path = "crates/pumpkin-plugin-runtime", default-features = false }
+pumpkin-profiler = { path = "crates/pumpkin-profiler", default-features = false }
 pumpkin-protocol = { path = "crates/pumpkin-protocol", default-features = false }
 pumpkin-util = { path = "crates/pumpkin-util", default-features = false }
 pumpkin-wasm-host = { path = "crates/pumpkin-wasm-host", default-features = false }

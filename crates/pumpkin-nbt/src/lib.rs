@@ -136,6 +136,7 @@ impl Nbt {
     ///
     /// Returns [`Error::NoRootCompound`] when the first tag is not a compound.
     pub fn read<'a, R: NbtReadHelper<'a>>(reader: &mut R) -> Result<Self, Error> {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NbtRead);
         let tag_type_id = reader.get_u8()?;
 
         if tag_type_id != COMPOUND_ID {
@@ -152,6 +153,7 @@ impl Nbt {
     ///
     /// The returned document has an empty [`Self::name`].
     pub fn read_unnamed<'a, R: NbtReadHelper<'a>>(reader: &mut R) -> Result<Self, Error> {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NbtRead);
         let tag_type_id = reader.get_u8()?;
 
         if tag_type_id != COMPOUND_ID {
@@ -167,6 +169,7 @@ impl Nbt {
     /// Serializes this document using the Java Edition NBT representation.
     #[must_use]
     pub fn write(self) -> Bytes {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NbtWrite);
         let mut bytes = Vec::new();
         let mut writer = NbtWriteHelperJava::new(&mut bytes);
         if writer.write_u8(COMPOUND_ID).is_ok()
@@ -211,6 +214,7 @@ impl Nbt {
     /// Serializes this document without the root compound's name.
     #[must_use]
     pub fn write_unnamed(self) -> Bytes {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NbtWrite);
         let mut bytes = Vec::new();
         let mut writer = NbtWriteHelperJava::new(&mut bytes);
 

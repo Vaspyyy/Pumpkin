@@ -1,5 +1,9 @@
 use rustc_hash::FxHashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use pumpkin_data::scoreboard::ScoreboardDisplaySlot;
 use pumpkin_protocol::{
@@ -113,18 +117,36 @@ impl ScoreboardTarget for NoTarget {
     fn send_je<J: ClientPacket + Sync>(&self, _je_packet: &J) {}
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Scoreboard {
     objectives: FxHashMap<String, ScoreboardObjective>,
     display_slots: FxHashMap<ScoreboardDisplaySlot, String>,
     scores: FxHashMap<String, FxHashMap<String, ScoreboardScore>>,
     teams: FxHashMap<String, Team>,
+    has_teams: Arc<AtomicBool>,
+}
+
+impl Clone for Scoreboard {
+    fn clone(&self) -> Self {
+        Self {
+            objectives: self.objectives.clone(),
+            display_slots: self.display_slots.clone(),
+            scores: self.scores.clone(),
+            teams: self.teams.clone(),
+            has_teams: Arc::new(AtomicBool::new(!self.teams.is_empty())),
+        }
+    }
 }
 
 impl Scoreboard {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub(crate) fn has_teams_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.has_teams)
     }
 
     #[must_use]
@@ -486,6 +508,7 @@ impl Scoreboard {
         });
 
         self.teams.insert(team.name.clone(), team);
+        self.has_teams.store(true, Ordering::Release);
     }
 
     pub fn create_team(&mut self, target: &impl ScoreboardTarget, team: Team) {
@@ -516,6 +539,7 @@ impl Scoreboard {
         });
 
         self.teams.insert(team.name.clone(), team);
+        self.has_teams.store(true, Ordering::Release);
     }
 
     pub fn remove_team(&mut self, target: &impl ScoreboardTarget, name: &str) {
@@ -532,6 +556,8 @@ impl Scoreboard {
         });
 
         self.teams.remove(name);
+        self.has_teams
+            .store(!self.teams.is_empty(), Ordering::Release);
     }
 
     pub fn add_player_to_team(
@@ -1261,6 +1287,7 @@ impl ScoreboardBuilder {
     #[must_use]
     pub fn team(mut self, team: Team) -> Self {
         self.scoreboard.teams.insert(team.name.clone(), team);
+        self.scoreboard.has_teams.store(true, Ordering::Release);
         self
     }
 

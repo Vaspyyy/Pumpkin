@@ -3270,6 +3270,7 @@ impl Player {
 
     pub fn process_inbound_packets(&self) {
         const MAX_PACKETS_PER_TICK: usize = 64;
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::PlayerInboundPackets);
 
         // Both callers run this after the world's block-update flush. Acknowledge the previous
         // tick's predictions here so Java clients receive the authoritative block states before
@@ -3376,6 +3377,7 @@ impl Player {
     /// Inbound packets go first, for all players, so every tick sees this tick's moves.
     #[expect(clippy::too_many_lines)]
     pub fn tick<'a>(&'a self, server: &'a Server) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::PlayerTick);
         if let ClientPlatform::Bedrock(client) = self.client.as_ref() {
             client.tick_network_latency(self);
         }
@@ -3592,10 +3594,26 @@ impl Player {
                         }
                         _ => Vec::new(),
                     };
-                    let encoded = crate::net::ChunkSender::encode_batch_shared(
-                        &batch,
-                        &world.encoded_chunk_cache,
-                    );
+                    let compression = server
+                        .advanced_config
+                        .networking
+                        .java
+                        .compression
+                        .enabled
+                        .then(|| {
+                            let info = &server.advanced_config.networking.java.compression.info;
+                            (info.threshold as usize, info.level)
+                        });
+                    let encoded = {
+                        pumpkin_profiler::profile_scope!(
+                            pumpkin_profiler::SpanId::PlayerChunkEncodeBatch
+                        );
+                        crate::net::ChunkSender::encode_batch_shared(
+                            &batch,
+                            &world.encoded_chunk_cache,
+                            compression,
+                        )
+                    };
                     let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
                     let sent = self.chunk_sender.try_lock().map_or_else(
                         |_| Vec::new(),
@@ -3604,7 +3622,12 @@ impl Player {
                             sender.commit_batch(&batch, &encoded, &self.client, current_epoch)
                         },
                     );
-                    self.pair_entities_in_chunks(&world, &sent);
+                    {
+                        pumpkin_profiler::profile_scope!(
+                            pumpkin_profiler::SpanId::PlayerChunkPairEntities
+                        );
+                        self.pair_entities_in_chunks(&world, &sent);
+                    }
                 }
                 ClientPlatform::Bedrock(bedrock) => {
                     let current_epoch = self.chunk_send_epoch.load(Ordering::Relaxed);
@@ -4859,6 +4882,9 @@ impl Player {
         }
         drop(guard);
         let world = self.world();
+        if !world.scoreboard_has_teams.load(Ordering::Relaxed) {
+            return None;
+        }
         let sb = world
             .scoreboard
             .lock()
@@ -4882,6 +4908,9 @@ impl Player {
         }
         drop(guard);
         let world = self.world();
+        if !world.scoreboard_has_teams.load(Ordering::Relaxed) {
+            return None;
+        }
         let sb = world
             .scoreboard
             .lock()

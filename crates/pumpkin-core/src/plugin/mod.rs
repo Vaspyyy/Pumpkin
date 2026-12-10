@@ -539,6 +539,22 @@ pub struct PluginId {
     manager: u64,
 }
 
+/// Computes a 2-bit 64-bit bloom mask for a static event type name at compile time.
+#[inline]
+pub(crate) const fn event_name_bloom_mask(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    let bit1 = 1u64 << (h & 63);
+    let bit2 = 1u64 << ((h >> 32) & 63);
+    bit1 | bit2
+}
+
 /// Core plugin management system
 #[repr(C)]
 pub struct PluginManager {
@@ -564,6 +580,8 @@ pub struct PluginManager {
     main_thread_id: ThreadId,
     /// Tells this manager's plugins from same-named ones of another manager
     id: u64,
+    /// 64-bit bloom filter over registered event names for 1-ns negative `has_handlers` / `fire` checks.
+    event_bloom: Arc<AtomicU64>,
 }
 
 /// Represents a successfully loaded plugin
@@ -647,7 +665,26 @@ impl PluginManager {
             hot_reload_enabled: AtomicBool::new(false),
             main_thread_id: std::thread::current().id(),
             id: NEXT_MANAGER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            event_bloom: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Returns a shared handle to the live event-name bloom filter for zero-RMW hot-path checks.
+    #[must_use]
+    pub(crate) fn event_bloom_arc(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.event_bloom)
+    }
+
+    fn refresh_event_bloom(&self) {
+        let snapshot = self.handlers.load();
+        let mut mask = 0u64;
+        for (event_name, handlers) in snapshot.iter() {
+            if !handlers.is_empty() {
+                mask |= event_name_bloom_mask(event_name);
+            }
+        }
+        self.event_bloom
+            .store(mask, std::sync::atomic::Ordering::Release);
     }
 
     /// Add a new plugin loader implementation
@@ -2139,6 +2176,7 @@ impl PluginManager {
             });
             Arc::new(new_handlers)
         });
+        self.refresh_event_bloom();
         removed
     }
 
@@ -2263,10 +2301,16 @@ impl PluginManager {
                 .push(handler.clone());
             Arc::new(new_handlers)
         });
+        self.refresh_event_bloom();
     }
 
     #[must_use]
     pub fn has_handlers<E: Payload + 'static>(&self) -> bool {
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::PluginEventChecks);
+        let mask = event_name_bloom_mask(E::get_name_static());
+        if (self.event_bloom.load(std::sync::atomic::Ordering::Acquire) & mask) != mask {
+            return false;
+        }
         self.handlers
             .load()
             .get(E::get_name_static())
@@ -2320,6 +2364,10 @@ impl PluginManager {
 
     /// Returns the event after blocking handlers and notifications have finished.
     pub async fn fire<E: Payload + 'static>(&self, server: &Arc<Server>, event: E) -> E {
+        let mask = event_name_bloom_mask(E::get_name_static());
+        if (self.event_bloom.load(std::sync::atomic::Ordering::Acquire) & mask) != mask {
+            return event;
+        }
         let snapshot = self.handlers.load();
         let Some(handlers) = snapshot
             .get(E::get_name_static())
@@ -2336,6 +2384,11 @@ impl PluginManager {
         reason = "The pinned future stores the event before returning."
     )]
     pub fn fire_blocking<E: Payload + 'static>(&self, server: &Arc<Server>, event: E) -> E {
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::PluginEventChecks);
+        let mask = event_name_bloom_mask(E::get_name_static());
+        if (self.event_bloom.load(std::sync::atomic::Ordering::Acquire) & mask) != mask {
+            return event;
+        }
         let snapshot = self.handlers.load();
         let Some(handlers) = snapshot
             .get(E::get_name_static())
@@ -2343,6 +2396,8 @@ impl PluginManager {
         else {
             return event;
         };
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::PluginEventFire);
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::PluginEventsFired);
 
         let mut result = None;
         Self::block_on_dispatch(

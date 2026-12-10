@@ -12,7 +12,7 @@ use pumpkin_util::{
 
 use crate::generation::noise::router::{
     chunk_noise_router::{ChunkNoiseFunctionComponent, StaticChunkNoiseFunctionComponentImpl},
-    density_volume::{DensityBuffer, DensityVolume},
+    density_volume::{DensityBuffer, DensityVolume, SubBox},
 };
 
 use super::{NoiseFunctionComponentRange, StaticIndependentChunkNoiseFunctionComponentImpl};
@@ -140,6 +140,7 @@ impl StaticChunkNoiseFunctionComponentImpl for IntervalSelect {
         ChunkNoiseFunctionComponent::sample_from_stack(&mut component_stack[..=func_index], pos)
     }
 
+    #[expect(clippy::too_many_lines)]
     fn sample_volume(
         &self,
         component_stack: &mut [ChunkNoiseFunctionComponent],
@@ -151,25 +152,117 @@ impl StaticChunkNoiseFunctionComponentImpl for IntervalSelect {
             buffer,
             volume,
         );
-        let mut function_buffers = Vec::with_capacity(self.functions_indices.len());
-        for &function_index in self.functions_indices {
-            let mut function_buffer = DensityBuffer::acquire(volume);
-            ChunkNoiseFunctionComponent::sample_volume_from_stack(
-                &mut component_stack[..=function_index],
-                &mut function_buffer,
-                volume,
-            );
-            function_buffers.push(function_buffer);
-        }
-        for (index, value) in buffer.iter_mut().enumerate() {
-            let mut selected_index = self.thresholds.len();
-            for (i, &threshold) in self.thresholds.iter().enumerate() {
-                if *value < threshold {
-                    selected_index = i;
-                    break;
+        let func_count = self.functions_indices.len();
+        let mut boxes_stack = [SubBox::empty(); 8];
+        let mut boxes_heap = Vec::new();
+        let boxes: &mut [SubBox] = if func_count <= 8 {
+            &mut boxes_stack[..func_count]
+        } else {
+            boxes_heap.resize(func_count, SubBox::empty());
+            &mut boxes_heap
+        };
+
+        let total = buffer.len();
+        let mut bucket_stack = [0u8; 2048];
+        let mut bucket_heap = Vec::new();
+        let buckets: &mut [u8] = if total <= 2048 {
+            &mut bucket_stack[..total]
+        } else {
+            bucket_heap.resize(total, 0u8);
+            &mut bucket_heap
+        };
+
+        let thresholds = self.thresholds;
+        let default_bucket = thresholds.len();
+        let mut index = 0usize;
+        for z in 0..volume.size_z {
+            for x in 0..volume.size_x {
+                for y in 0..volume.size_y {
+                    let v = buffer[index];
+                    let mut selected = default_bucket;
+                    for (i, &threshold) in thresholds.iter().enumerate() {
+                        if v < threshold {
+                            selected = i;
+                            break;
+                        }
+                    }
+                    buckets[index] = selected as u8;
+                    boxes[selected].include(x, y, z);
+                    index += 1;
                 }
             }
-            *value = function_buffers[selected_index][index];
+        }
+
+        for (bucket_idx, sub_box) in boxes.iter().enumerate() {
+            if sub_box.count == 0 {
+                continue;
+            }
+            let function_index = self.functions_indices[bucket_idx];
+            if sub_box.count == total {
+                ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                    &mut component_stack[..=function_index],
+                    buffer,
+                    volume,
+                );
+                return;
+            }
+            if let Some(c) =
+                ChunkNoiseFunctionComponent::constant_value_at(component_stack, function_index)
+            {
+                let b = bucket_idx as u8;
+                for z in sub_box.min_z..=sub_box.max_z {
+                    for x in sub_box.min_x..=sub_box.max_x {
+                        let base = volume.index_unchecked(x, sub_box.min_y, z);
+                        let len = sub_box.max_y - sub_box.min_y + 1;
+                        for o in 0..len {
+                            if buckets[base + o] == b {
+                                buffer[base + o] = c;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let sub_vol = sub_box.sub_volume(volume);
+            let b = bucket_idx as u8;
+            if !volume.is_block_step() && sub_box.count <= 16 && sub_box.count * 3 < sub_vol.size()
+            {
+                for z in sub_box.min_z..=sub_box.max_z {
+                    let block_z = volume.block_z(z);
+                    for x in sub_box.min_x..=sub_box.max_x {
+                        let block_x = volume.block_x(x);
+                        let base = volume.index_unchecked(x, sub_box.min_y, z);
+                        for y in sub_box.min_y..=sub_box.max_y {
+                            let idx = base + (y - sub_box.min_y);
+                            if buckets[idx] == b {
+                                buffer[idx] = ChunkNoiseFunctionComponent::sample_from_stack(
+                                    &mut component_stack[..=function_index],
+                                    &Vector3::new(block_x, volume.block_y(y), block_z),
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut sub_buf = DensityBuffer::acquire(&sub_vol);
+            ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                &mut component_stack[..=function_index],
+                &mut sub_buf,
+                &sub_vol,
+            );
+            let mut src = 0usize;
+            for z in sub_box.min_z..=sub_box.max_z {
+                for x in sub_box.min_x..=sub_box.max_x {
+                    let dst_base = volume.index_unchecked(x, sub_box.min_y, z);
+                    for o in 0..sub_vol.size_y {
+                        if buckets[dst_base + o] == b {
+                            buffer[dst_base + o] = sub_buf[src + o];
+                        }
+                    }
+                    src += sub_vol.size_y;
+                }
+            }
         }
     }
 }
@@ -562,6 +655,13 @@ impl NoiseFunctionComponentRange for RangeChoice {
     }
 }
 
+enum BranchEval {
+    Identity,
+    Constant(f32),
+    SparsePoints,
+    SubVolume(DensityVolume, DensityBuffer),
+}
+
 impl StaticChunkNoiseFunctionComponentImpl for RangeChoice {
     fn sample(
         &self,
@@ -586,12 +686,14 @@ impl StaticChunkNoiseFunctionComponentImpl for RangeChoice {
         }
     }
 
+    #[expect(clippy::too_many_lines)]
     fn sample_volume(
         &self,
         component_stack: &mut [ChunkNoiseFunctionComponent],
         buffer: &mut [f32],
         volume: &DensityVolume,
     ) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenNoiseRangeChoice);
         ChunkNoiseFunctionComponent::sample_volume_from_stack(
             &mut component_stack[..=self.input_index],
             buffer,
@@ -599,55 +701,138 @@ impl StaticChunkNoiseFunctionComponentImpl for RangeChoice {
         );
         let min_inc = self.data.min_inclusive;
         let max_exc = self.data.max_exclusive;
-        let mut any_in = false;
-        let mut any_out = false;
-        for &v in buffer.iter() {
-            if min_inc <= v && v < max_exc {
-                any_in = true;
-            } else {
-                any_out = true;
-            }
-            if any_in && any_out {
-                break;
+
+        let mut in_box = SubBox::empty();
+        let mut out_box = SubBox::empty();
+        let mut index = 0usize;
+        for z in 0..volume.size_z {
+            for x in 0..volume.size_x {
+                let mut col_in_lo = usize::MAX;
+                let mut col_in_hi = 0usize;
+                let mut col_in_hits = 0usize;
+                let mut col_out_lo = usize::MAX;
+                let mut col_out_hi = 0usize;
+                let mut col_out_hits = 0usize;
+                for y in 0..volume.size_y {
+                    let v = buffer[index];
+                    if min_inc <= v && v < max_exc {
+                        if y < col_in_lo {
+                            col_in_lo = y;
+                        }
+                        col_in_hi = y;
+                        col_in_hits += 1;
+                    } else {
+                        if y < col_out_lo {
+                            col_out_lo = y;
+                        }
+                        col_out_hi = y;
+                        col_out_hits += 1;
+                    }
+                    index += 1;
+                }
+                if col_in_hits > 0 {
+                    in_box.include_y_span(x, z, col_in_lo, col_in_hi, col_in_hits);
+                }
+                if col_out_hits > 0 {
+                    out_box.include_y_span(x, z, col_out_lo, col_out_hi, col_out_hits);
+                }
             }
         }
-        if !any_out {
-            ChunkNoiseFunctionComponent::sample_volume_from_stack(
-                &mut component_stack[..=self.when_in_index],
-                buffer,
-                volume,
-            );
+
+        if out_box.count == 0 {
+            if self.when_in_index != self.input_index {
+                ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                    &mut component_stack[..=self.when_in_index],
+                    buffer,
+                    volume,
+                );
+            }
             return;
         }
-        if !any_in {
-            ChunkNoiseFunctionComponent::sample_volume_from_stack(
-                &mut component_stack[..=self.when_out_index],
-                buffer,
-                volume,
-            );
+        if in_box.count == 0 {
+            if self.when_out_index != self.input_index {
+                ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                    &mut component_stack[..=self.when_out_index],
+                    buffer,
+                    volume,
+                );
+            }
             return;
         }
-        let mut when_in = DensityBuffer::acquire(volume);
-        ChunkNoiseFunctionComponent::sample_volume_from_stack(
-            &mut component_stack[..=self.when_in_index],
-            &mut when_in,
-            volume,
-        );
-        let mut when_out = DensityBuffer::acquire(volume);
-        ChunkNoiseFunctionComponent::sample_volume_from_stack(
-            &mut component_stack[..=self.when_out_index],
-            &mut when_out,
-            volume,
-        );
-        for ((value, &when_in), &when_out) in
-            buffer.iter_mut().zip(when_in.iter()).zip(when_out.iter())
-        {
-            let input = *value;
-            *value = if min_inc <= input && input < max_exc {
-                when_in
-            } else {
-                when_out
-            };
+
+        let eval_branch = |stack: &mut [ChunkNoiseFunctionComponent],
+                           branch_idx: usize,
+                           sub_box: &SubBox|
+         -> BranchEval {
+            if branch_idx == self.input_index {
+                return BranchEval::Identity;
+            }
+            if let Some(c) = ChunkNoiseFunctionComponent::constant_value_at(stack, branch_idx) {
+                return BranchEval::Constant(c);
+            }
+            let sub_vol = sub_box.sub_volume(volume);
+            if !volume.is_block_step() && sub_box.count <= 8 && sub_box.count * 4 < sub_vol.size() {
+                return BranchEval::SparsePoints;
+            }
+            let mut buf = DensityBuffer::acquire(&sub_vol);
+            ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                &mut stack[..=branch_idx],
+                &mut buf,
+                &sub_vol,
+            );
+            BranchEval::SubVolume(sub_vol, buf)
+        };
+
+        let in_eval = eval_branch(component_stack, self.when_in_index, &in_box);
+        let out_eval = eval_branch(component_stack, self.when_out_index, &out_box);
+
+        let mut idx = 0usize;
+        for z in 0..volume.size_z {
+            let block_z = volume.block_z(z);
+            for x in 0..volume.size_x {
+                let block_x = volume.block_x(x);
+                for y in 0..volume.size_y {
+                    let v = buffer[idx];
+                    if min_inc <= v && v < max_exc {
+                        match &in_eval {
+                            BranchEval::Identity => {}
+                            BranchEval::Constant(c) => buffer[idx] = *c,
+                            BranchEval::SparsePoints => {
+                                buffer[idx] = ChunkNoiseFunctionComponent::sample_from_stack(
+                                    &mut component_stack[..=self.when_in_index],
+                                    &Vector3::new(block_x, volume.block_y(y), block_z),
+                                );
+                            }
+                            BranchEval::SubVolume(sub_vol, buf) => {
+                                buffer[idx] = buf[sub_vol.index_unchecked(
+                                    x - in_box.min_x,
+                                    y - in_box.min_y,
+                                    z - in_box.min_z,
+                                )];
+                            }
+                        }
+                    } else {
+                        match &out_eval {
+                            BranchEval::Identity => {}
+                            BranchEval::Constant(c) => buffer[idx] = *c,
+                            BranchEval::SparsePoints => {
+                                buffer[idx] = ChunkNoiseFunctionComponent::sample_from_stack(
+                                    &mut component_stack[..=self.when_out_index],
+                                    &Vector3::new(block_x, volume.block_y(y), block_z),
+                                );
+                            }
+                            BranchEval::SubVolume(sub_vol, buf) => {
+                                buffer[idx] = buf[sub_vol.index_unchecked(
+                                    x - out_box.min_x,
+                                    y - out_box.min_y,
+                                    z - out_box.min_z,
+                                )];
+                            }
+                        }
+                    }
+                    idx += 1;
+                }
+            }
         }
     }
 }

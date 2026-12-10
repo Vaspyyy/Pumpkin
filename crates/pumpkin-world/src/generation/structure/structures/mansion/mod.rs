@@ -298,11 +298,19 @@ impl MansionTemplatePiece {
 
             let mut placed_entry = palette.clone();
             if chunk.get_block_state(&position).to_block_id() == Block::WATER.id
+                && placed_entry
+                    .properties
+                    .iter()
+                    .any(|p| matches!(p, pumpkin_data::Property::Waterlogged(false)))
                 && let Some(waterlogged) =
-                    placed_entry.properties.iter_mut().find_map(|p| match p {
-                        pumpkin_data::Property::Waterlogged(w) => Some(w),
-                        _ => None,
-                    })
+                    placed_entry
+                        .properties
+                        .to_mut()
+                        .iter_mut()
+                        .find_map(|p| match p {
+                            pumpkin_data::Property::Waterlogged(w) => Some(w),
+                            _ => None,
+                        })
             {
                 *waterlogged = true;
             }
@@ -571,7 +579,7 @@ mod tests {
             properties
                 .iter()
                 .filter_map(|(key, value)| pumpkin_data::Property::from_str_pair(key, value))
-                .collect(),
+                .collect::<Vec<_>>(),
         )
     }
 

@@ -5,6 +5,7 @@ use pumpkin_util::math::position::BlockPos;
 
 use crate::world::World;
 
+pub mod alternate_current;
 pub mod bell;
 pub mod buttons;
 pub mod comparator;
@@ -80,15 +81,22 @@ pub fn get_redstone_power_no_dust(
 pub fn get_max_strong_power(world: &World, pos: &BlockPos, dust_power: bool) -> u8 {
     let mut max_power = 0;
     for side in BlockDirection::all() {
-        let (block, state) = world.get_block_and_state(&pos.offset(side.to_offset()));
+        let neighbor_pos = pos.offset(side.to_offset());
+        let (block, state) = world.get_block_and_state(&neighbor_pos);
+        if block == &Block::AIR || (!dust_power && block == &Block::REDSTONE_WIRE) {
+            continue;
+        }
         max_power = max_power.max(get_strong_power(
             block,
             state,
             world,
-            &pos.offset(side.to_offset()),
+            &neighbor_pos,
             side,
             dust_power,
         ));
+        if max_power >= SIGNAL_MAX {
+            return SIGNAL_MAX;
+        }
     }
     max_power
 }

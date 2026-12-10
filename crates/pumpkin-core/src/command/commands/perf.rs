@@ -63,6 +63,7 @@ impl CommandExecutor for PerfStartExecutor {
         let generation = server.perf_profiler.start(current_tick).map_err(
             |StartPerfError::AlreadyRunning| ALREADY_RUNNING_ERROR_TYPE.create_without_context(),
         )?;
+        pumpkin_profiler::start("perf-command");
 
         context.source.send_feedback(
             TextComponent::translate_cross(
@@ -84,6 +85,12 @@ impl CommandExecutor for PerfStartExecutor {
                 .perf_profiler
                 .stop_if_generation(generation, current_tick)
             {
+                let report = pumpkin_profiler::stop();
+                let _ = pumpkin_profiler::write_report_bundle(
+                    &report,
+                    std::path::Path::new("profiles"),
+                    "perf-latest",
+                );
                 send_stopped_feedback(&source, result);
             }
         });
@@ -102,6 +109,12 @@ impl CommandExecutor for PerfStopExecutor {
             .perf_profiler
             .stop(current_tick)
             .map_err(|StopPerfError::NotRunning| NOT_RUNNING_ERROR_TYPE.create_without_context())?;
+        let report = pumpkin_profiler::stop();
+        let _ = pumpkin_profiler::write_report_bundle(
+            &report,
+            std::path::Path::new("profiles"),
+            "perf-latest",
+        );
 
         send_stopped_feedback(&context.source, result);
 

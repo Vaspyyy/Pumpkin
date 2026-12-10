@@ -272,37 +272,14 @@ impl BlockBehaviour for RedstoneWireBlock {
 }
 
 // ---------------------------------------------------------------------------
-// Evaluator Logic (matching DefaultRedstoneWireEvaluator)
+// Evaluator Logic (Alternate Current single-pass power graph)
 // ---------------------------------------------------------------------------
 
 pub fn update_power_strength(world: &Arc<World>, pos: &BlockPos) {
-    let (block, state) = world.get_block_and_state(pos);
-    if block != &Block::REDSTONE_WIRE {
-        return;
-    }
-
-    let mut wire = RedstoneWireProperties::from_state_id(state.id);
-    let target_strength = calculate_target_strength(world, pos);
-
-    if wire.power != target_strength {
-        wire.power = target_strength;
-        let new_state_id = wire.to_state_id(&Block::REDSTONE_WIRE);
-
-        world.set_block_state(pos, new_state_id, BlockFlags::NOTIFY_LISTENERS);
-
-        let mut to_update = Vec::with_capacity(7);
-        to_update.push(*pos);
-        for direction in BlockDirection::all() {
-            to_update.push(pos.offset(direction.to_offset()));
-        }
-
-        for block_pos in to_update {
-            update_neighbors_at(world, &block_pos, &Block::REDSTONE_WIRE);
-        }
-    }
+    super::alternate_current::update_network(world, pos);
 }
 
-fn calculate_target_strength(world: &World, pos: &BlockPos) -> u8 {
+pub(super) fn calculate_target_strength(world: &World, pos: &BlockPos) -> u8 {
     let block_signal = get_block_signal(world, pos);
     if block_signal == 15 {
         return 15;
@@ -311,11 +288,14 @@ fn calculate_target_strength(world: &World, pos: &BlockPos) -> u8 {
     block_signal.max(wire_signal)
 }
 
-fn get_block_signal(world: &World, pos: &BlockPos) -> u8 {
+pub(super) fn get_block_signal(world: &World, pos: &BlockPos) -> u8 {
     let mut max_signal = 0;
     for side in BlockDirection::all() {
         let neighbor_pos = pos.offset(side.to_offset());
         let (neighbor_block, neighbor_state) = world.get_block_and_state(&neighbor_pos);
+        if neighbor_block == &Block::AIR || neighbor_block == &Block::REDSTONE_WIRE {
+            continue;
+        }
         let signal =
             get_redstone_power_no_dust(neighbor_block, neighbor_state, world, neighbor_pos, side);
         if signal == 15 {

@@ -186,6 +186,30 @@ pub struct Server {
     world_info_writer: Arc<dyn WorldInfoWriter>,
 }
 
+static SHARED_SIMULATION_POOL: std::sync::LazyLock<Result<Arc<rayon::ThreadPool>, String>> =
+    std::sync::LazyLock::new(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let sim_threads = (cpus / 2).clamp(2, 8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(sim_threads)
+            .thread_name(|i| format!("Simulation-{i}"))
+            .build()
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    });
+
+static SHARED_COMPUTE_POOL: std::sync::LazyLock<Result<Arc<rayon::ThreadPool>, String>> =
+    std::sync::LazyLock::new(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let compute_threads = (cpus / 4).clamp(2, 4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(compute_threads)
+            .thread_name(|i| format!("Compute-{i}"))
+            .build()
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    });
+
 impl Server {
     #[expect(clippy::too_many_lines)]
     pub async fn new(
@@ -328,22 +352,14 @@ impl Server {
             management_settings,
         ));
 
-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let simulation_pool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(cpus)
-                .thread_name(|i| format!("Simulation-{i}"))
-                .build()
-                .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e)))?,
-        );
-        let compute_threads = (cpus / 2).clamp(2, 8);
-        let compute_pool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(compute_threads)
-                .thread_name(|i| format!("Compute-{i}"))
-                .build()
-                .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e)))?,
-        );
+        let simulation_pool = SHARED_SIMULATION_POOL
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e.clone())))?;
+        let compute_pool = SHARED_COMPUTE_POOL
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e.clone())))?;
 
         let server = Self {
             basic_config,
@@ -1463,8 +1479,12 @@ impl Server {
     /// and world/game logic ticking (which is affected by freeze state).
     pub fn tick(self: &Arc<Self>) {
         self.simulation_pool.install(|| {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerTick);
             // Do not flush mid-tick; `Flush` is `flushChannel`.
-            let suspended = self.suspend_player_flushes();
+            let suspended = {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerSuspendFlushes);
+                self.suspend_player_flushes()
+            };
             if self.tick_rate_manager.runs_game_elements() {
                 self.tick_worlds();
                 // Always run player and network ticking, even when game is frozen
@@ -1472,8 +1492,14 @@ impl Server {
                 self.sync_game_time();
                 self.tick_players_and_network();
             }
-            self.flush_pending_block_updates();
-            Self::resume_player_flushes(&suspended);
+            {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerFlushBlockUpdates);
+                self.flush_pending_block_updates();
+            };
+            {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerResumeFlushes);
+                Self::resume_player_flushes(&suspended);
+            };
         });
     }
 
@@ -1504,20 +1530,33 @@ impl Server {
 
     /// Ticks the game logic for all worlds. This is the part that is affected by `/tick freeze`.
     pub fn tick_worlds(self: &Arc<Self>) {
-        let source = crate::command::CommandSender::Console
-            .into_source(self)
-            .with_silent();
-        let _ = self
-            .datapack_manager
-            .execute_function(self, &source, "#minecraft:tick");
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerTickWorlds);
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerDatapackTick);
+            let source = crate::command::CommandSender::Console
+                .into_source(self)
+                .with_silent();
+            let _ = self
+                .datapack_manager
+                .execute_function(self, &source, "#minecraft:tick");
+        }
 
-        self.plugin_manager.tick_loaders(self);
-        self.scheduled_functions.tick(
-            self,
-            self.tick_count.load(std::sync::atomic::Ordering::Relaxed) as u64,
-        );
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerPluginTickLoaders);
+            self.plugin_manager.tick_loaders(self);
+        };
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerScheduledFunctions);
+            self.scheduled_functions.tick(
+                self,
+                self.tick_count.load(std::sync::atomic::Ordering::Relaxed) as u64,
+            );
+        };
 
-        self.sync_game_time();
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerSyncGameTime);
+            self.sync_game_time();
+        };
 
         let worlds = self.worlds.load();
         worlds.par_iter().for_each(|world| {
@@ -1525,7 +1564,10 @@ impl Server {
         });
 
         // Global tasks
-        self.player_data_storage.tick(self);
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerPlayerDataTick);
+            self.player_data_storage.tick(self);
+        }
     }
 
     /// Vanilla `tickChildren` "timeSync": every 20 ticks, also while frozen.
@@ -1543,6 +1585,7 @@ impl Server {
 
     /// Updates the tick time statistics with the duration of the last tick.
     pub fn update_tick_times(&self, tick_duration_nanos: i64) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ServerUpdateTickTimes);
         let tick_count = self.tick_count.fetch_add(1, Ordering::Relaxed);
         let index = (tick_count % 100) as usize;
 

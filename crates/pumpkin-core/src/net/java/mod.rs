@@ -1,9 +1,10 @@
 use pumpkin_protocol::java::client::play::{CChunkBatchEnd, CChunkBatchStart, CPlayDisconnect};
 use pumpkin_world::level::SyncChunk;
+use std::io::Write;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use std::{io::Write, sync::Arc};
 
 use bytes::Bytes;
 use crossbeam::atomic::AtomicCell;
@@ -80,10 +81,15 @@ use crate::net::{
     ClientPlatform, GameProfile, MAX_PENDING_BYTES, PacketRateLimiter, PlayerConfig,
     decrement_pending_bytes,
 };
+use crate::plugin::Payload;
 use crate::plugin::api::events::world::chunk_send::ChunkSend;
+use crate::plugin::event_name_bloom_mask;
 use crate::plugin::player::player_custom_payload::PlayerCustomPayloadEvent;
 use crate::plugin::server::packet::PacketSentEvent;
 use crate::{error::PumpkinError, server::Server};
+
+static PACKET_SENT_BLOOM_MASK: LazyLock<u64> =
+    LazyLock::new(|| event_name_bloom_mask(PacketSentEvent::get_name_static()));
 
 /// Packet id followed by its payload, as the outgoing writer expects it.
 fn frame_packet(packet_id: i32, payload: &[u8]) -> Option<Bytes> {
@@ -164,6 +170,14 @@ pub struct JavaClient {
     pub above_ground_vehicle_tick_count: AtomicI32,
     /// Vanilla `suspendFlushingOnServerThread`.
     suspend_flushing: Arc<AtomicBool>,
+    /// Snapshot of connection compression `(threshold, level)` from login.
+    compression: Option<(usize, u32)>,
+    /// Mid-tick coalesced packet buffer while `suspend_flushing` is active.
+    suspended_batch: std::sync::Mutex<Vec<OutgoingPacket>>,
+    suspended_batch_nonempty: AtomicBool,
+    /// Shared live `PluginManager` event bloom filter for 1-ns `PacketSentEvent` bypass
+    /// without `ArcSwap` or `Weak<Server>::upgrade` atomic refcount contention.
+    plugin_event_bloom: OnceLock<Arc<AtomicU64>>,
 }
 
 impl JavaClient {
@@ -174,6 +188,7 @@ impl JavaClient {
         config: PlayerConfig,
     ) -> Self {
         let (send, recv) = tokio::sync::mpsc::unbounded_channel();
+        let compression = pending.network_writer.compression();
 
         Self {
             id: pending.id,
@@ -208,7 +223,39 @@ impl JavaClient {
             client_vehicle_is_floating: AtomicBool::new(false),
             above_ground_vehicle_tick_count: AtomicI32::new(0),
             suspend_flushing: Arc::new(AtomicBool::new(false)),
+            compression,
+            suspended_batch: std::sync::Mutex::new(Vec::new()),
+            suspended_batch_nonempty: AtomicBool::new(false),
+            plugin_event_bloom: OnceLock::new(),
         }
+    }
+
+    fn send_drained_batch(&self, drained: Vec<OutgoingPacket>) {
+        if drained.is_empty() {
+            return;
+        }
+        if self
+            .outgoing_packet_queue_send
+            .send(OutgoingPacket::Batch(drained))
+            .is_err()
+            && !self.close_token.is_cancelled()
+        {
+            self.close_token.cancel();
+        }
+    }
+
+    fn flush_suspended_batch(&self) {
+        if !self.suspended_batch_nonempty.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .suspended_batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let drained = std::mem::take(&mut *guard);
+        self.suspended_batch_nonempty
+            .store(false, Ordering::Release);
+        self.send_drained_batch(drained);
     }
 
     /// Vanilla `ServerCommonPacketListenerImpl.suspendFlushing`.
@@ -225,14 +272,34 @@ impl JavaClient {
             .store(0, Ordering::Relaxed);
     }
 
-    /// Vanilla `resumeFlushing`: queue `flushChannel` then lift the hold.
+    /// Vanilla `resumeFlushing`: flush any coalesced mid-tick batch, queue `flushChannel`, then lift the hold.
     pub fn resume_flushing(&self) {
-        self.flush_channel();
+        let mut guard = self
+            .suspended_batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let drained = std::mem::take(&mut *guard);
+        self.suspended_batch_nonempty
+            .store(false, Ordering::Release);
+        self.send_drained_batch(drained);
+        if self
+            .outgoing_packet_queue_send
+            .send(OutgoingPacket::Flush)
+            .is_err()
+            && !self.close_token.is_cancelled()
+        {
+            warn!(
+                "Failed to queue flush for client {}: channel closed",
+                self.id
+            );
+            self.close_token.cancel();
+        }
         self.suspend_flushing.store(false, Ordering::Release);
     }
 
     /// Flushes Channel even while suspended.
     pub fn flush_channel(&self) {
+        self.flush_suspended_batch();
         if self
             .outgoing_packet_queue_send
             .send(OutgoingPacket::Flush)
@@ -253,7 +320,47 @@ impl JavaClient {
     }
 
     pub fn set_player(&self, player: Arc<Player>) {
+        if self.plugin_event_bloom.get().is_none()
+            && let Some(server) = player.world().server.upgrade()
+        {
+            let _ = self
+                .plugin_event_bloom
+                .set(server.plugin_manager.event_bloom_arc());
+        }
         self.player.store(Arc::new(Some(player)));
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn compression(&self) -> Option<(usize, u32)> {
+        self.compression
+    }
+
+    /// Returns `true` when this client is on `CURRENT_MC_VERSION` in `Play` state and no
+    /// `PacketSentEvent` plugin handlers are registered (1-ns lock-free check with zero RMWs).
+    #[inline]
+    #[must_use]
+    pub fn can_bypass_packet_sent(&self) -> bool {
+        if self.version.load() != CURRENT_MC_VERSION
+            || !matches!(self.connection_state.load(), ConnectionState::Play)
+        {
+            return false;
+        }
+        let mask = *PACKET_SENT_BLOOM_MASK;
+        if let Some(bloom) = self.plugin_event_bloom.get() {
+            return (bloom.load(Ordering::Acquire) & mask) != mask;
+        }
+        let player_guard = self.player.load();
+        let Some(player) = (**player_guard).as_ref() else {
+            return true;
+        };
+        let Some(server) = player.world().server.upgrade() else {
+            return true;
+        };
+        let bloom = self
+            .plugin_event_bloom
+            .get_or_init(|| server.plugin_manager.event_bloom_arc());
+        (bloom.load(Ordering::Acquire) & mask) != mask
     }
 
     pub async fn progress_player_packets(&self, player: &Arc<Player>, server: &Arc<Server>) {
@@ -531,19 +638,37 @@ impl JavaClient {
     /// plugins (anti-cheats, protocol libraries) see every outbound packet. `observe` is
     /// `false` for packets a plugin injected itself, to avoid echoing them back.
     fn translate_outgoing(&self, packet_data: Bytes, observe: bool) -> (Option<Bytes>, Vec<Bytes>) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NetOutboundTranslate);
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::NetTranslateOutgoingCalls);
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::NetOutboundPackets);
+        pumpkin_profiler::profile_count_add!(
+            pumpkin_profiler::CounterId::NetOutboundBytesRaw,
+            packet_data.len()
+        );
         let current_version = self.version.load() == CURRENT_MC_VERSION;
-        if current_version
-            && (!observe || !matches!(self.connection_state.load(), ConnectionState::Play))
-        {
-            return (Some(packet_data), Vec::new());
+        if current_version {
+            if !observe || !matches!(self.connection_state.load(), ConnectionState::Play) {
+                return (Some(packet_data), Vec::new());
+            }
+            if let Some(bloom) = self.plugin_event_bloom.get() {
+                let mask = *PACKET_SENT_BLOOM_MASK;
+                if (bloom.load(Ordering::Acquire) & mask) != mask {
+                    return (Some(packet_data), Vec::new());
+                }
+            }
         }
-        let player = self.player.load_full();
-        let Some(player) = player.as_ref() else {
+        let player_guard = self.player.load();
+        let Some(player) = (**player_guard).as_ref() else {
             return (Some(packet_data), Vec::new());
         };
         let Some(server) = player.world().server.upgrade() else {
             return (Some(packet_data), Vec::new());
         };
+        if self.plugin_event_bloom.get().is_none() {
+            let _ = self
+                .plugin_event_bloom
+                .set(server.plugin_manager.event_bloom_arc());
+        }
         if !server.plugin_manager.has_handlers::<PacketSentEvent>() {
             return (Some(packet_data), Vec::new());
         }
@@ -617,9 +742,96 @@ impl JavaClient {
         self.queue_outgoing(OutgoingPacket::normal(packet_data), packet_len)
     }
 
+    /// Fast path for pre-framed, pre-compressed shared packets (such as cached `CChunkData`).
+    /// Falls back to standard per-client encoding when protocol version, compression, or
+    /// `PacketSentEvent` plugins require per-client handling.
+    pub fn try_enqueue_pre_framed_packet(
+        &self,
+        raw_payload: Bytes,
+        pre_framed: Option<&(Option<(usize, u32)>, Bytes)>,
+    ) -> bool {
+        if let Some((cached_comp, framed)) = pre_framed
+            && *cached_comp == self.compression
+            && !self.close_token.is_cancelled()
+            && self.can_bypass_packet_sent()
+        {
+            return self.try_enqueue_pre_framed_wire(framed.clone(), raw_payload.len());
+        }
+        self.try_enqueue_packet_data(raw_payload)
+    }
+
+    /// Directly enqueues already length-prefixed (and compressed if configured) wire bytes for a
+    /// client whose `can_bypass_packet_sent()` and compression config have already been validated.
+    #[inline]
+    pub fn try_enqueue_pre_framed_wire(&self, frame: Bytes, raw_len: usize) -> bool {
+        self.try_enqueue_pre_framed_wire_counted(frame, raw_len, 1)
+    }
+
+    /// Variant of [`Self::try_enqueue_pre_framed_wire`] for coalesced multi-packet wire buffers,
+    /// recording `packet_count` packets in outbound profiler counters.
+    #[inline]
+    pub fn try_enqueue_pre_framed_wire_counted(
+        &self,
+        frame: Bytes,
+        raw_len: usize,
+        packet_count: usize,
+    ) -> bool {
+        if self.close_token.is_cancelled() {
+            return false;
+        }
+        pumpkin_profiler::profile_count_add!(
+            pumpkin_profiler::CounterId::NetOutboundPackets,
+            packet_count
+        );
+        pumpkin_profiler::profile_count_add!(
+            pumpkin_profiler::CounterId::NetOutboundBytesRaw,
+            raw_len
+        );
+        let Some(packet_len) = self.reserve_bytes(raw_len) else {
+            return false;
+        };
+        self.queue_outgoing(OutgoingPacket::pre_framed(frame, raw_len), packet_len)
+    }
+
     /// `false` once the writer is gone. Then the connection is closed.
     fn queue_outgoing(&self, packet: OutgoingPacket, packet_len: usize) -> bool {
-        if self.outgoing_packet_queue_send.send(packet).is_ok() {
+        const MAX_COALESCED_BATCH: usize = 256;
+
+        if self.suspend_flushing.load(Ordering::Acquire) && packet.can_coalesce() {
+            let mut guard = self
+                .suspended_batch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.suspend_flushing.load(Ordering::Acquire) {
+                guard.push(packet);
+                self.suspended_batch_nonempty.store(true, Ordering::Release);
+                if guard.len() >= MAX_COALESCED_BATCH {
+                    let drained = std::mem::take(&mut *guard);
+                    self.suspended_batch_nonempty
+                        .store(false, Ordering::Release);
+                    self.send_drained_batch(drained);
+                }
+                return true;
+            }
+            // `resume_flushing` just drained and lifted the hold; send in FIFO order under lock.
+            if self.outgoing_packet_queue_send.send(packet).is_ok() {
+                return true;
+            }
+            drop(guard);
+        } else if self.suspended_batch_nonempty.load(Ordering::Acquire) {
+            let mut guard = self
+                .suspended_batch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let drained = std::mem::take(&mut *guard);
+            self.suspended_batch_nonempty
+                .store(false, Ordering::Release);
+            self.send_drained_batch(drained);
+            if self.outgoing_packet_queue_send.send(packet).is_ok() {
+                return true;
+            }
+            drop(guard);
+        } else if self.outgoing_packet_queue_send.send(packet).is_ok() {
             return true;
         }
         decrement_pending_bytes(&self.pending_bytes, packet_len);
@@ -688,6 +900,7 @@ impl JavaClient {
     }
 
     pub fn try_kick(&self, reason: &TextComponent) {
+        self.flush_suspended_batch();
         if let Some(data) = self
             .serialize_disconnect(reason)
             .and_then(|data| self.translate_outgoing(data, false).0)
@@ -861,6 +1074,7 @@ impl JavaClient {
     /// This function does not attempt to send any disconnect packets to the client.
     /// Packets already queued are still written and flushed, bounded by `DISCONNECT_FLUSH_TIMEOUT`.
     pub fn close(&self) {
+        self.flush_suspended_batch();
         self.close_token.cancel();
     }
 

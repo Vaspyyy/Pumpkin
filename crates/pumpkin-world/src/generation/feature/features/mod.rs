@@ -147,6 +147,32 @@ impl JavaBlockPosHashSet {
             .flat_map(|bucket| bucket.iter().map(|(_, pos)| pos))
     }
 
+    pub fn clear(&mut self) {
+        for bucket in &mut self.buckets {
+            bucket.clear();
+        }
+        if self.buckets.len() > 16 {
+            self.buckets.truncate(16);
+            self.threshold = 12;
+        }
+        self.len = 0;
+    }
+
+    pub fn drain_into_vec(&mut self, out: &mut Vec<BlockPos>) {
+        out.clear();
+        out.reserve(self.len);
+        for bucket in &mut self.buckets {
+            for (_, pos) in bucket.drain(..) {
+                out.push(pos);
+            }
+        }
+        if self.buckets.len() > 16 {
+            self.buckets.truncate(16);
+            self.threshold = 12;
+        }
+        self.len = 0;
+    }
+
     #[must_use]
     pub fn into_vec(self) -> Vec<BlockPos> {
         let mut out = Vec::with_capacity(self.len);

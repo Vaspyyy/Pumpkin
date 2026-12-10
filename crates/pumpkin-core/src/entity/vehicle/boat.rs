@@ -247,6 +247,10 @@ impl EntityBase for BoatEntity {
         true
     }
 
+    fn is_potentially_collidable(&self) -> bool {
+        true
+    }
+
     fn max_passengers(&self) -> usize {
         self.max_passengers()
     }

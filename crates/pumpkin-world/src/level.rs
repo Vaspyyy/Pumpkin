@@ -607,6 +607,7 @@ impl Level {
         active_chunks: &FxHashSet<Vector2<i32>>,
         random_tick_speed: i64,
     ) -> TickData {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickGetData);
         let samples_per_section = random_tick_speed.max(0);
 
         let mut ticks = TickData {
@@ -944,6 +945,7 @@ impl Level {
     }
 
     pub fn get_block_state(&self, position: &BlockPos) -> BlockStateId {
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::BlockStateGets);
         let (chunk_coordinate, relative) = position.chunk_and_chunk_relative_position();
         let id = self
             .read_chunk_sync(&chunk_coordinate, |chunk| {

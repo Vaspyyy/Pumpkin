@@ -461,7 +461,9 @@ impl StaticIndependentChunkNoiseFunctionComponentImpl for InterpolatedNoiseSampl
         )
     }
 
+    #[expect(clippy::too_many_lines)]
     fn sample_volume(&self, buffer: &mut [f32], volume: &DensityVolume) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenNoiseInterpolated);
         buffer.fill(0.0);
         self.main_noise.add_to_volume(
             buffer,
@@ -470,35 +472,149 @@ impl StaticIndependentChunkNoiseFunctionComponentImpl for InterpolatedNoiseSampl
             self.main_y_multiplier,
             1.0,
         );
-        for value in buffer.iter_mut() {
-            *value = Self::choice(*value);
+
+        let cols = volume.size_x * volume.size_z;
+        let mut min_bounds_stack = [(0u16, 0u16); 64];
+        let mut max_bounds_stack = [(0u16, 0u16); 64];
+        let mut min_bounds_heap = Vec::new();
+        let mut max_bounds_heap = Vec::new();
+        let (min_bounds, max_bounds) = if cols <= 64 {
+            (&mut min_bounds_stack[..cols], &mut max_bounds_stack[..cols])
+        } else {
+            min_bounds_heap.resize(cols, (0u16, 0u16));
+            max_bounds_heap.resize(cols, (0u16, 0u16));
+            (
+                min_bounds_heap.as_mut_slice(),
+                max_bounds_heap.as_mut_slice(),
+            )
+        };
+
+        let mut min_y_lo = usize::MAX;
+        let mut min_y_hi = 0usize;
+        let mut max_y_lo = usize::MAX;
+        let mut max_y_hi = 0usize;
+        let mut min_active = 0usize;
+        let mut max_active = 0usize;
+
+        let mut idx = 0usize;
+        for col in 0..cols {
+            let mut c_min_lo = usize::MAX;
+            let mut c_min_hi = 0usize;
+            let mut c_max_lo = usize::MAX;
+            let mut c_max_hi = 0usize;
+            for y in 0..volume.size_y {
+                let alpha = Self::choice(buffer[idx]);
+                buffer[idx] = alpha;
+                if alpha < 1.0 {
+                    if y < c_min_lo {
+                        c_min_lo = y;
+                    }
+                    c_min_hi = y + 1;
+                    min_active += 1;
+                }
+                if alpha > 0.0 {
+                    if y < c_max_lo {
+                        c_max_lo = y;
+                    }
+                    c_max_hi = y + 1;
+                    max_active += 1;
+                }
+                idx += 1;
+            }
+            if c_min_lo < c_min_hi {
+                min_bounds[col] = (c_min_lo as u16, c_min_hi as u16);
+                min_y_lo = min_y_lo.min(c_min_lo);
+                min_y_hi = min_y_hi.max(c_min_hi);
+            }
+            if c_max_lo < c_max_hi {
+                max_bounds[col] = (c_max_lo as u16, c_max_hi as u16);
+                max_y_lo = max_y_lo.min(c_max_lo);
+                max_y_hi = max_y_hi.max(c_max_hi);
+            }
         }
+
+        let total = buffer.len();
+        if max_active == 0 {
+            buffer.fill(0.0);
+            self.min_limit_noise.add_to_volume(
+                buffer,
+                volume,
+                self.xz_multiplier,
+                self.y_multiplier,
+                1.0,
+            );
+            return;
+        }
+        if min_active == 0 {
+            buffer.fill(0.0);
+            self.max_limit_noise.add_to_volume(
+                buffer,
+                volume,
+                self.xz_multiplier,
+                self.y_multiplier,
+                1.0,
+            );
+            return;
+        }
+
         let mut first = DensityBuffer::acquire(volume);
         first.fill(0.0);
-        self.min_limit_noise.add_to_volume(
-            &mut first,
-            volume,
-            self.xz_multiplier,
-            self.y_multiplier,
-            1.0,
-        );
+        if min_active == total {
+            self.min_limit_noise.add_to_volume(
+                &mut first,
+                volume,
+                self.xz_multiplier,
+                self.y_multiplier,
+                1.0,
+            );
+        } else {
+            self.min_limit_noise.add_to_volume_where(
+                &mut first,
+                buffer,
+                min_bounds,
+                min_y_lo,
+                min_y_hi,
+                volume,
+                self.xz_multiplier,
+                self.y_multiplier,
+                1.0,
+                |alpha| alpha < 1.0,
+            );
+        }
+
         let mut second = DensityBuffer::acquire(volume);
         second.fill(0.0);
-        self.max_limit_noise.add_to_volume(
-            &mut second,
-            volume,
-            self.xz_multiplier,
-            self.y_multiplier,
-            1.0,
-        );
-        for ((value, first), second) in buffer.iter_mut().zip(first.iter()).zip(second.iter()) {
+        if max_active == total {
+            self.max_limit_noise.add_to_volume(
+                &mut second,
+                volume,
+                self.xz_multiplier,
+                self.y_multiplier,
+                1.0,
+            );
+        } else {
+            self.max_limit_noise.add_to_volume_where(
+                &mut second,
+                buffer,
+                max_bounds,
+                max_y_lo,
+                max_y_hi,
+                volume,
+                self.xz_multiplier,
+                self.y_multiplier,
+                1.0,
+                |alpha| alpha > 0.0,
+            );
+        }
+
+        for ((value, &first), &second) in buffer.iter_mut().zip(first.iter()).zip(second.iter()) {
             let alpha = *value;
             *value = if alpha == 0.0 {
-                *first
+                first
             } else if alpha == 1.0 {
-                *second
+                second
             } else {
-                lerp(alpha, *first, *second)
+                lerp(alpha, first, second)
             };
         }
     }

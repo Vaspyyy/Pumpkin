@@ -1,5 +1,5 @@
 use pumpkin_data::{
-    Block, BlockState,
+    Block, BlockState, BlockStateId,
     fluid::Fluid,
     tag::{self, Taggable},
 };
@@ -45,6 +45,20 @@ impl PathfindingContext {
     }
 
     #[must_use]
+    pub fn without_cache(mob_position: Vector3<i32>, world: Arc<World>) -> Self {
+        Self {
+            path_type_cache: None,
+            mob_position,
+            world,
+            collision_cache: FxHashMap::default(),
+        }
+    }
+
+    pub const fn take_cache(&mut self) -> Option<PathTypeCache> {
+        self.path_type_cache.take()
+    }
+
+    #[must_use]
     pub const fn mob_position(&self) -> Vector3<i32> {
         self.mob_position
     }
@@ -81,11 +95,8 @@ impl PathfindingContext {
     }
 
     #[must_use]
-    pub fn compute_path_type_from_state(&self, pos: Vector3<i32>) -> PathType {
-        let block_pos = pos.as_blockpos();
-        let state_id = self.world.get_block_state_id(&block_pos);
-        let block = Block::from_state_id(state_id);
-        let state = BlockState::from_id(state_id);
+    pub fn classify_state_id(world: &World, state_id: BlockStateId) -> PathType {
+        let (block, state) = BlockState::from_id_with_block(state_id);
 
         if state.is_air() {
             return PathType::Open;
@@ -171,7 +182,10 @@ impl PathfindingContext {
             };
         }
 
-        if !self.is_pathfindable(&block_pos, PathComputationType::Land) {
+        if !world
+            .block_registry
+            .is_pathfindable(block, state, PathComputationType::Land)
+        {
             return PathType::Blocked;
         }
 
@@ -180,6 +194,27 @@ impl PathfindingContext {
         }
 
         PathType::Open
+    }
+
+    fn build_path_type_lut(world: &World) -> Box<[PathType]> {
+        let count = usize::from(BlockStateId::COUNT);
+        let mut lut = Vec::with_capacity(count);
+        for raw in 0..BlockStateId::COUNT {
+            let state_id = BlockStateId::new_or_air(raw);
+            lut.push(Self::classify_state_id(world, state_id));
+        }
+        lut.into_boxed_slice()
+    }
+
+    #[must_use]
+    pub fn compute_path_type_from_state(&self, pos: Vector3<i32>) -> PathType {
+        let block_pos = pos.as_blockpos();
+        let state_id = self.world.get_block_state_id(&block_pos);
+        let lut = self
+            .world
+            .path_type_lut
+            .get_or_init(|| Self::build_path_type_lut(&self.world));
+        lut[usize::from(state_id.as_u16())]
     }
 
     pub fn get_land_node_type(&mut self, pos: Vector3<i32>) -> PathType {

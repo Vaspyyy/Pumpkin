@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 pumpkin-codecs.workspace = true
+pumpkin-profiler.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
 uuid.workspace = true

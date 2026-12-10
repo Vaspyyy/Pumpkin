@@ -160,6 +160,64 @@ impl DensityVolume {
         None
     }
 
+    #[must_use]
+    pub const fn sub_volume(
+        &self,
+        min_x: usize,
+        max_x: usize,
+        min_y: usize,
+        max_y: usize,
+        min_z: usize,
+        max_z: usize,
+    ) -> Self {
+        Self::new(
+            max_x - min_x + 1,
+            max_y - min_y + 1,
+            max_z - min_z + 1,
+            self.block_x(min_x),
+            self.block_y(min_y),
+            self.block_z(min_z),
+            self.step_block_x,
+            self.step_block_y,
+            self.step_block_z,
+        )
+    }
+
+    /// Returns `(offset_x, offset_y, offset_z)` if every sample point of `sub`
+    /// lies at a contiguous grid offset inside `self`.
+    #[inline]
+    #[must_use]
+    pub const fn sub_volume_offset(&self, sub: &Self) -> Option<(usize, usize, usize)> {
+        if (sub.size_x > 1 && self.step_block_x != sub.step_block_x)
+            || (sub.size_y > 1 && self.step_block_y != sub.step_block_y)
+            || (sub.size_z > 1 && self.step_block_z != sub.step_block_z)
+        {
+            return None;
+        }
+        let rel_x = sub.min_block_x - self.min_block_x;
+        let rel_y = sub.min_block_y - self.min_block_y;
+        let rel_z = sub.min_block_z - self.min_block_z;
+        if rel_x < 0
+            || rel_y < 0
+            || rel_z < 0
+            || rel_x % self.step_block_x != 0
+            || rel_y % self.step_block_y != 0
+            || rel_z % self.step_block_z != 0
+        {
+            return None;
+        }
+        let ox = (rel_x / self.step_block_x) as usize;
+        let oy = (rel_y / self.step_block_y) as usize;
+        let oz = (rel_z / self.step_block_z) as usize;
+        if ox + sub.size_x > self.size_x
+            || oy + sub.size_y > self.size_y
+            || oz + sub.size_z > self.size_z
+        {
+            return None;
+        }
+        Some((ox, oy, oz))
+    }
+
     pub fn fill_with(&self, buffer: &mut [f32], mut sample: impl FnMut(&Vector3<i32>) -> f32) {
         debug_assert_eq!(buffer.len(), self.size());
         let mut index = 0;

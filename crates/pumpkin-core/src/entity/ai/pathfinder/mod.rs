@@ -86,6 +86,8 @@ impl PathFinder {
         reach_range: i32,
         max_visited_nodes_multiplier: f32,
     ) -> Option<Path> {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobPathfinderFindPath);
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::PathfinderSearches);
         self.open_set.clear();
         self.neighbors_buf.clear();
         if targets.is_empty() {
@@ -301,6 +303,13 @@ impl EvaluatorKind {
         }
     }
 
+    pub fn take_path_type_cache(&mut self) -> Option<path_type_cache::PathTypeCache> {
+        self.base_mut()
+            .context
+            .as_mut()
+            .and_then(PathfindingContext::take_cache)
+    }
+
     pub fn done(&mut self) {
         match self {
             Self::Walk(e) => e.done(),
@@ -490,6 +499,7 @@ pub struct PathNavigation {
     pub cuts_water_border_corners: bool,
     path_length_override: Option<f32>,
     path_finder: Option<PathFinder>,
+    reusable_path_type_cache: Option<path_type_cache::PathTypeCache>,
     update_pathfinder_max_visited_nodes: bool,
     pub is_idle: AtomicBool,
     /// Callbacks invoked during path preparation and completion. Vanilla calls `onPathfindingStart`
@@ -547,6 +557,7 @@ impl PathNavigation {
             cuts_water_border_corners: true,
             path_length_override: None,
             path_finder: None,
+            reusable_path_type_cache: None,
             update_pathfinder_max_visited_nodes: false,
             is_idle: AtomicBool::new(true),
             on_pathfinding_start: None,
@@ -653,7 +664,7 @@ impl PathNavigation {
         path
     }
 
-    fn prepare_evaluator(&mut self, entity: &LivingEntity) -> (uuid::Uuid, u64) {
+    fn prepare_evaluator(&mut self, entity: &LivingEntity, use_cache: bool) -> (uuid::Uuid, u64) {
         if let Some(on_start) = self.on_pathfinding_start {
             on_start(entity, self);
         }
@@ -664,7 +675,14 @@ impl PathNavigation {
             world.navigation_change_sequence.load(Ordering::Acquire),
         );
         let mut mob_data = MobData::from_entity(entity, &world);
-        let context = PathfindingContext::new(BlockPos::floored_v(mob_data.position).0, world);
+        let mob_pos = BlockPos::floored_v(mob_data.position).0;
+        let context = if use_cache {
+            let mut cache = self.reusable_path_type_cache.take().unwrap_or_default();
+            cache.clear();
+            PathfindingContext::with_cache(mob_pos, world, cache)
+        } else {
+            PathfindingContext::without_cache(mob_pos, world)
+        };
         mob_data.can_swim = self.can_float;
 
         mob_data.set_pathfinding_malus(PathType::DangerFire, 16.0);
@@ -687,17 +705,26 @@ impl PathNavigation {
         world_change
     }
 
-    fn get_path_type(&mut self, entity: &LivingEntity, position: BlockPos) -> PathType {
-        self.prepare_evaluator(entity);
-        let mut context = PathfindingContext::new(
-            entity.entity.block_pos.load().0,
-            entity.entity.world.load_full(),
-        );
-        let path_type = self.evaluator.get_path_type(&mut context, position);
+    fn finish_evaluator(&mut self, entity: &LivingEntity) {
+        if let Some(cache) = self.evaluator.take_path_type_cache() {
+            self.reusable_path_type_cache = Some(cache);
+        }
         self.evaluator.done();
         if let Some(on_done) = self.on_pathfinding_done {
             on_done(entity, self);
         }
+    }
+
+    fn get_path_type(&mut self, entity: &LivingEntity, position: BlockPos) -> PathType {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobPathGetPathType);
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::PathGetTypeCalls);
+        self.prepare_evaluator(entity, false);
+        let mut context = PathfindingContext::without_cache(
+            entity.entity.block_pos.load().0,
+            entity.entity.world.load_full(),
+        );
+        let path_type = self.evaluator.get_path_type(&mut context, position);
+        self.finish_evaluator(entity);
         path_type
     }
 
@@ -716,7 +743,7 @@ impl PathNavigation {
         targets: &[BlockPos],
         reach_range: i32,
     ) -> Option<Path> {
-        let world_change = self.prepare_evaluator(entity);
+        let world_change = self.prepare_evaluator(entity, true);
 
         let max_path_length = self.mob_max_follow_range(entity);
         // Vanilla sizes the search from the base follow range until the first update request.
@@ -740,10 +767,7 @@ impl PathNavigation {
             reach_range,
             self.max_visited_nodes_multiplier,
         );
-        self.evaluator.done();
-        if let Some(on_done) = self.on_pathfinding_done {
-            on_done(entity, self);
-        }
+        self.finish_evaluator(entity);
         if let Some(path) = &mut path {
             path.world_change = Some(world_change);
         }

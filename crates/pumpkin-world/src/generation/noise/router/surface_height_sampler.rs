@@ -1,8 +1,57 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicI32, Ordering},
+};
+
+use dashmap::DashMap;
 use pumpkin_data::noise_router::WrapperType;
 use pumpkin_util::math::vector3::Vector3;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::generation::{biome_coords, positions::chunk_pos};
+
+const SURFACE_TILE_SIZE: usize = 64; // 8x8 biome columns (32x32 blocks)
+const SURFACE_UNSET: i32 = i32::MIN;
+const MAX_SHARED_TILES: usize = 16_384; // ~4 MiB cap covering 65,536 chunks
+
+/// Dimension-wide lock-free tile cache for preliminary surface height estimates.
+///
+/// Preliminary surface heights depend solely on the world seed and `(biome_x, biome_z)`,
+/// so sharing 8x8 biome-column tiles across chunks avoids recomputing the same
+/// 7x7 chunk neighborhood columns in aquifers, surface rules, carvers, and structures.
+pub struct SharedSurfaceHeightCache {
+    tiles: DashMap<u64, Arc<[AtomicI32; SURFACE_TILE_SIZE]>, FxBuildHasher>,
+}
+
+impl SharedSurfaceHeightCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            tiles: DashMap::with_hasher(FxBuildHasher),
+        }
+    }
+
+    fn get_or_create_tile(&self, tile_key: u64) -> Arc<[AtomicI32; SURFACE_TILE_SIZE]> {
+        if let Some(existing) = self.tiles.get(&tile_key) {
+            return Arc::clone(&existing);
+        }
+        if self.tiles.len() >= MAX_SHARED_TILES {
+            self.tiles.clear();
+        }
+        Arc::clone(
+            self.tiles
+                .entry(tile_key)
+                .or_insert_with(|| Arc::new(std::array::from_fn(|_| AtomicI32::new(SURFACE_UNSET))))
+                .value(),
+        )
+    }
+}
+
+impl Default for SharedSurfaceHeightCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 use super::{
     chunk_density_function::{Cache, ChunkSpecificNoiseFunctionComponent},
@@ -40,14 +89,44 @@ pub struct SurfaceHeightEstimateSampler<'a> {
     base: &'a ProtoSurfaceEstimator,
     component_stack: Option<Box<[ChunkNoiseFunctionComponent<'a>]>>,
 
-    // TODO: Can this be a flat map? I think the aquifer sampler samples outside of the chunk
+    shared: Option<&'a SharedSurfaceHeightCache>,
+    last_tile_key: u64,
+    last_tile: Option<Arc<[AtomicI32; SURFACE_TILE_SIZE]>>,
+
     cache: FxHashMap<u64, i32>,
 }
 
 impl<'a> SurfaceHeightEstimateSampler<'a> {
     pub fn estimate_height(&mut self, block_x: i32, block_z: i32) -> i32 {
-        let biome_aligned_x = biome_coords::to_block(biome_coords::from_block(block_x));
-        let biome_aligned_z = biome_coords::to_block(biome_coords::from_block(block_z));
+        let biome_x = biome_coords::from_block(block_x);
+        let biome_z = biome_coords::from_block(block_z);
+        let biome_aligned_x = biome_coords::to_block(biome_x);
+        let biome_aligned_z = biome_coords::to_block(biome_z);
+
+        if let Some(shared) = self.shared {
+            let tile_x = biome_x >> 3;
+            let tile_z = biome_z >> 3;
+            let tile_key = chunk_pos::packed(tile_x as u64, tile_z as u64);
+            let slot = (((biome_x & 7) << 3) | (biome_z & 7)) as usize;
+
+            if self.last_tile_key != tile_key || self.last_tile.is_none() {
+                self.last_tile = Some(shared.get_or_create_tile(tile_key));
+                self.last_tile_key = tile_key;
+            }
+            if let Some(tile) = &self.last_tile {
+                let cached = tile[slot].load(Ordering::Relaxed);
+                if cached != SURFACE_UNSET {
+                    return cached;
+                }
+            }
+            let estimate = self.calculate_height_estimate(biome_aligned_x, biome_aligned_z);
+            if estimate != SURFACE_UNSET
+                && let Some(tile) = &self.last_tile
+            {
+                tile[slot].store(estimate, Ordering::Relaxed);
+            }
+            return estimate;
+        }
 
         let packed_column = chunk_pos::packed(biome_aligned_x as u64, biome_aligned_z as u64);
         if let Some(&estimate) = self.cache.get(&packed_column) {
@@ -122,7 +201,31 @@ impl<'a> SurfaceHeightEstimateSampler<'a> {
             minimum_y: build_options.minimum_y,
             y_level_step_count: build_options.y_level_step_count,
 
+            shared: None,
+            last_tile_key: u64::MAX,
+            last_tile: None,
             cache,
+        }
+    }
+
+    #[must_use]
+    pub fn generate_shared(
+        base: &'a ProtoSurfaceEstimator,
+        build_options: &SurfaceHeightSamplerBuilderOptions,
+        shared: &'a SharedSurfaceHeightCache,
+    ) -> Self {
+        Self {
+            base,
+            component_stack: None,
+
+            maximum_y: build_options.maximum_y,
+            minimum_y: build_options.minimum_y,
+            y_level_step_count: build_options.y_level_step_count,
+
+            shared: Some(shared),
+            last_tile_key: u64::MAX,
+            last_tile: None,
+            cache: FxHashMap::default(),
         }
     }
 

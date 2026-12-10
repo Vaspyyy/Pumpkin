@@ -169,11 +169,16 @@ impl PoolAliasLookup {
     }
 
     #[must_use]
-    pub fn lookup<'a>(&'a self, mut id: &'a str, _random: &mut RandomGenerator) -> &'a str {
+    pub fn lookup_str<'a>(&'a self, mut id: &'a str) -> &'a str {
         while let Some(target) = self.aliases.get(id) {
             id = target.as_str();
         }
         id
+    }
+
+    #[must_use]
+    pub fn lookup<'a>(&'a self, id: &'a str, _random: &mut RandomGenerator) -> &'a str {
+        self.lookup_str(id)
     }
 }
 
@@ -263,6 +268,9 @@ struct Placer {
     max_depth: i32,
     pieces: Vec<Box<PoolElementStructurePiece>>,
     placing: PlacingQueue,
+    source_jigsaws_scratch: Vec<JigsawBlock>,
+    target_pieces_scratch: Vec<Arc<super::jigsaw::PoolElement>>,
+    target_jigsaws_scratch: Vec<JigsawBlock>,
 }
 
 impl Placer {
@@ -272,6 +280,9 @@ impl Placer {
             max_depth,
             pieces: vec![center_piece],
             placing: PlacingQueue::new(),
+            source_jigsaws_scratch: Vec::new(),
+            target_pieces_scratch: Vec::new(),
+            target_jigsaws_scratch: Vec::new(),
         }
     }
 
@@ -298,10 +309,17 @@ impl Placer {
         let source_bb = self.pieces[source_piece_idx].piece.bounding_box;
         let source_box_y = source_bb.min.y;
 
-        let source_jigsaws =
-            source_element.get_shuffled_jigsaw_blocks(source_box_position, source_rotation, random);
+        let mut source_jigsaws = std::mem::take(&mut self.source_jigsaws_scratch);
+        source_element.get_shuffled_jigsaw_blocks_into(
+            source_box_position,
+            source_rotation,
+            random,
+            &mut source_jigsaws,
+        );
+        let mut target_pieces = std::mem::take(&mut self.target_pieces_scratch);
+        let mut target_jigsaws = std::mem::take(&mut self.target_jigsaws_scratch);
 
-        'source_jigsaws: for source_jigsaw in source_jigsaws {
+        'source_jigsaws: for source_jigsaw in &source_jigsaws {
             let source_direction = source_jigsaw.facing;
             let source_jigsaw_pos = source_jigsaw.pos;
             let target_jigsaw_pos = source_jigsaw_pos.add(
@@ -312,7 +330,7 @@ impl Placer {
             let source_jigsaw_local_y = source_jigsaw_pos.0.y - source_box_y;
             let mut source_jigsaw_base_height = i32::MIN;
 
-            let pool_name = pool_alias_lookup.lookup(&source_jigsaw.pool, random);
+            let pool_name = pool_alias_lookup.lookup_str(&source_jigsaw.pool);
             if pool_name == "minecraft:empty" || pool_name.is_empty() {
                 continue;
             }
@@ -326,7 +344,7 @@ impl Placer {
                 continue;
             }
 
-            let fallback_pool_name = pool_alias_lookup.lookup(&target_pool.fallback, random);
+            let fallback_pool_name = pool_alias_lookup.lookup_str(&target_pool.fallback);
             let fallback_pool = TemplatePool::discover(fallback_pool_name);
 
             let attach_inside_source = source_bb.contains(
@@ -342,17 +360,17 @@ impl Placer {
                 context_free.clone()
             };
 
-            let mut target_pieces = Vec::new();
+            target_pieces.clear();
             if depth != self.max_depth {
-                target_pieces.extend(target_pool.get_shuffled_elements(random));
+                target_pool.push_shuffled_elements(random, &mut target_pieces);
             }
             if let Some(fb) = &fallback_pool {
-                target_pieces.extend(fb.get_shuffled_elements(random));
+                fb.push_shuffled_elements(random, &mut target_pieces);
             }
 
             let placement_priority = source_jigsaw.placement_priority;
 
-            for target_element in target_pieces {
+            for target_element in &target_pieces {
                 if target_element.is_empty() {
                     break;
                 }
@@ -364,49 +382,56 @@ impl Placer {
                 }
 
                 for target_rotation in rotations {
-                    let target_jigsaws = target_element.get_shuffled_jigsaw_blocks(
+                    target_element.get_shuffled_jigsaw_blocks_into(
                         BlockPos::ZERO,
                         target_rotation,
                         random,
+                        &mut target_jigsaws,
                     );
-                    let hack_box = target_element.get_bounding_box(BlockPos::ZERO, target_rotation);
-                    let hack_box_y_span = hack_box.max.y - hack_box.min.y + 1;
+                    let mut lazy_expand_to: Option<i32> = None;
 
-                    let mut expand_to = 0;
-                    if do_expansion_hack && hack_box_y_span <= 16 {
-                        for target_jigsaw_x in &target_jigsaws {
-                            let target_jigsaw_relative = target_jigsaw_x.pos.add(
-                                target_jigsaw_x.facing.to_vector().x,
-                                target_jigsaw_x.facing.to_vector().y,
-                                target_jigsaw_x.facing.to_vector().z,
-                            );
-                            if !hack_box.contains(
-                                target_jigsaw_relative.0.x,
-                                target_jigsaw_relative.0.y,
-                                target_jigsaw_relative.0.z,
-                            ) {
-                                continue;
-                            }
+                    for target_jigsaw in &target_jigsaws {
+                        if can_attach(source_jigsaw, target_jigsaw) {
+                            let expand_to = *lazy_expand_to.get_or_insert_with(|| {
+                                let hack_box = target_element
+                                    .get_bounding_box(BlockPos::ZERO, target_rotation);
+                                let hack_box_y_span = hack_box.max.y - hack_box.min.y + 1;
+                                let mut expand = 0;
+                                if do_expansion_hack && hack_box_y_span <= 16 {
+                                    for target_jigsaw_x in &target_jigsaws {
+                                        let target_jigsaw_relative = target_jigsaw_x.pos.add(
+                                            target_jigsaw_x.facing.to_vector().x,
+                                            target_jigsaw_x.facing.to_vector().y,
+                                            target_jigsaw_x.facing.to_vector().z,
+                                        );
+                                        if !hack_box.contains(
+                                            target_jigsaw_relative.0.x,
+                                            target_jigsaw_relative.0.y,
+                                            target_jigsaw_relative.0.z,
+                                        ) {
+                                            continue;
+                                        }
 
-                            let child_pool_name =
-                                pool_alias_lookup.lookup(&target_jigsaw_x.pool, random);
-                            let child_pool = TemplatePool::discover(child_pool_name);
-                            let child_pool_size =
-                                child_pool.as_ref().map_or(0, |p| p.get_max_size());
-                            let child_fallback_size = child_pool
-                                .as_ref()
-                                .and_then(|p| {
-                                    let fb_name = pool_alias_lookup.lookup(&p.fallback, random);
-                                    TemplatePool::discover(fb_name)
-                                })
-                                .map_or(0, |p| p.get_max_size());
+                                        let child_pool_name =
+                                            pool_alias_lookup.lookup_str(&target_jigsaw_x.pool);
+                                        let child_pool = TemplatePool::discover(child_pool_name);
+                                        let child_pool_size =
+                                            child_pool.as_ref().map_or(0, |p| p.get_max_size());
+                                        let child_fallback_size = child_pool
+                                            .as_ref()
+                                            .and_then(|p| {
+                                                let fb_name =
+                                                    pool_alias_lookup.lookup_str(&p.fallback);
+                                                TemplatePool::discover(fb_name)
+                                            })
+                                            .map_or(0, |p| p.get_max_size());
 
-                            expand_to = expand_to.max(child_pool_size.max(child_fallback_size));
-                        }
-                    }
-
-                    for target_jigsaw in target_jigsaws {
-                        if can_attach(&source_jigsaw, &target_jigsaw) {
+                                        expand =
+                                            expand.max(child_pool_size.max(child_fallback_size));
+                                    }
+                                }
+                                expand
+                            });
                             let target_jigsaw_local_pos = target_jigsaw.pos;
                             let raw_target_box_pos = BlockPos::new(
                                 target_jigsaw_pos.0.x - target_jigsaw_local_pos.0.x,
@@ -467,7 +492,7 @@ impl Placer {
                                         target_bb,
                                         depth as u32 + 1,
                                     ),
-                                    element: target_element,
+                                    element: Arc::clone(target_element),
                                     pos: target_box_position,
                                     rotation: target_rotation,
                                     mirror: Mirror::None,
@@ -536,6 +561,12 @@ impl Placer {
                 }
             }
         }
+        source_jigsaws.clear();
+        target_pieces.clear();
+        target_jigsaws.clear();
+        self.source_jigsaws_scratch = source_jigsaws;
+        self.target_pieces_scratch = target_pieces;
+        self.target_jigsaws_scratch = target_jigsaws;
     }
 }
 

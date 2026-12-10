@@ -203,7 +203,6 @@ pub trait Carver {
 
 #[allow(clippy::too_many_lines)]
 pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
-    let existing_height_cache = std::mem::take(&mut chunk.surface_height_cache);
     let existing_aquifer = chunk.aquifer_sampler.take();
 
     if let Some(uniform_carvers) = generator.uniform_carvers
@@ -301,10 +300,10 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
             generation_shape.max_y() as i32,
             generation_shape.vertical_cell_block_count() as usize,
         );
-        let surface_height_sampler = SurfaceHeightEstimateSampler::generate_with_cache(
+        let surface_height_sampler = SurfaceHeightEstimateSampler::generate_shared(
             &generator.base_router.surface_estimator,
             &surface_config,
-            existing_height_cache,
+            &generator.surface_height_cache,
         );
         let carver_aquifer = generator.settings.aquifers_enabled.then(|| {
             CarverAquiferSampler::new_for_carving(

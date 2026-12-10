@@ -91,6 +91,8 @@ pub struct PreparedBatch {
 pub struct EncodedChunk {
     pub position: Vector2<i32>,
     pub payload: Bytes,
+    /// Optional pre-framed (length-prefixed + compressed) wire bytes keyed by `(compression_config, bytes)`.
+    pub pre_framed: Option<(Option<(usize, u32)>, Bytes)>,
     pub chunk_ref: Weak<ChunkData>,
 }
 
@@ -500,6 +502,7 @@ impl ChunkSender {
                 Some(EncodedChunk {
                     position: pos,
                     payload: Bytes::from(chunk_buf),
+                    pre_framed: None,
                     chunk_ref: Arc::downgrade(chunk),
                 })
             })
@@ -518,6 +521,7 @@ impl ChunkSender {
     pub fn encode_batch_shared(
         batch: &PreparedBatch,
         cache: &dashmap::DashMap<Vector2<i32>, EncodedChunk>,
+        compression: Option<(usize, u32)>,
     ) -> Vec<EncodedChunk> {
         batch
             .chunks
@@ -527,11 +531,18 @@ impl ChunkSender {
                 if let Some(cached) = cache.get(&pos)
                     && cached.is_fresh_for(candidate)
                 {
+                    pumpkin_profiler::profile_count!(
+                        pumpkin_profiler::CounterId::EncodedChunkCacheHits
+                    );
                     return Some(cached.value().clone());
                 }
+                pumpkin_profiler::profile_count!(
+                    pumpkin_profiler::CounterId::EncodedChunkCacheMisses
+                );
 
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::PlayerChunkWriteData);
                 let chunk = &candidate.chunk;
-                let mut chunk_buf = Vec::with_capacity(32 * 1024);
+                let mut chunk_buf = Vec::with_capacity(96 * 1024);
                 if chunk_buf
                     .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
                     .is_err()
@@ -545,9 +556,15 @@ impl ChunkSender {
                     return None;
                 }
 
+                let payload = Bytes::from(chunk_buf);
+                let pre_framed =
+                    pumpkin_protocol::java::packet_encoder::pre_frame_packet(&payload, compression)
+                        .ok()
+                        .map(|framed| (compression, framed));
                 let encoded = EncodedChunk {
                     position: pos,
-                    payload: Bytes::from(chunk_buf),
+                    payload,
+                    pre_framed,
                     chunk_ref: Arc::downgrade(chunk),
                 };
                 cache.insert(pos, encoded.clone());
@@ -609,9 +626,10 @@ impl ChunkSender {
 
             // A dropped packet (e.g. cancelled `PacketSentEvent`) never reached the client.
             let queued = match client {
-                ClientPlatform::Java(java_client) => {
-                    java_client.try_enqueue_packet_data(chunk.payload.clone())
-                }
+                ClientPlatform::Java(java_client) => java_client.try_enqueue_pre_framed_packet(
+                    chunk.payload.clone(),
+                    chunk.pre_framed.as_ref(),
+                ),
                 ClientPlatform::Bedrock(_) => {
                     client.try_enqueue_packet(chunk.payload.clone());
                     true

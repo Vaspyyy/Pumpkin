@@ -46,7 +46,7 @@ impl Default for CompressionInfo {
     fn default() -> Self {
         Self {
             threshold: 256,
-            level: 4,
+            level: 1,
         }
     }
 }

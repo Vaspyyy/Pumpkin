@@ -101,7 +101,7 @@ impl EndCityTemplatePiece {
         for block in &self.descriptor.template.blocks {
             let palette = &self.descriptor.template.palette[block.state as usize];
             if matches!(
-                palette.name.as_str(),
+                palette.name.as_ref(),
                 "minecraft:structure_void" | "minecraft:structure_block"
             ) || (!self.descriptor.overwrite && palette.name == "minecraft:air")
             {

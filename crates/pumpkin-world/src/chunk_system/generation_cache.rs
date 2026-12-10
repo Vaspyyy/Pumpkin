@@ -634,108 +634,136 @@ impl Cache {
         }
         match stage {
             StagedChunkEnum::Empty => panic!("empty stage"),
-            StagedChunkEnum::StructureStart => match generator {
-                generator::WorldGenerator::Noise(noise_gen) => {
-                    self.chunks[mid]
-                        .get_proto_chunk_mut()
-                        .set_structure_starts(noise_gen);
+            StagedChunkEnum::StructureStart => {
+                pumpkin_profiler::profile_scope!(
+                    pumpkin_profiler::SpanId::ChunkGenStageStructureStart
+                );
+                match generator {
+                    generator::WorldGenerator::Noise(noise_gen) => {
+                        self.chunks[mid]
+                            .get_proto_chunk_mut()
+                            .set_structure_starts(noise_gen);
+                    }
+                    generator::WorldGenerator::Flat(_) => {
+                        self.chunks[mid].get_proto_chunk_mut().stage =
+                            StagedChunkEnum::StructureStart;
+                    }
+                    generator::WorldGenerator::Custom(custom_gen) => {
+                        custom_gen.set_structure_starts(self.chunks[mid].get_proto_chunk_mut());
+                        self.chunks[mid].get_proto_chunk_mut().stage =
+                            StagedChunkEnum::StructureStart;
+                    }
                 }
-                generator::WorldGenerator::Flat(_) => {
-                    self.chunks[mid].get_proto_chunk_mut().stage = StagedChunkEnum::StructureStart;
+            }
+            StagedChunkEnum::StructureReferences => {
+                pumpkin_profiler::profile_scope!(
+                    pumpkin_profiler::SpanId::ChunkGenStageStructureRefs
+                );
+                match generator {
+                    generator::WorldGenerator::Noise(noise_gen) => {
+                        self.chunks[mid]
+                            .get_proto_chunk_mut()
+                            .set_structure_references(noise_gen);
+                    }
+                    generator::WorldGenerator::Flat(_) => {
+                        self.chunks[mid].get_proto_chunk_mut().stage =
+                            StagedChunkEnum::StructureReferences;
+                    }
+                    generator::WorldGenerator::Custom(custom_gen) => {
+                        custom_gen.set_structure_references(self.chunks[mid].get_proto_chunk_mut());
+                        self.chunks[mid].get_proto_chunk_mut().stage =
+                            StagedChunkEnum::StructureReferences;
+                    }
                 }
-                generator::WorldGenerator::Custom(custom_gen) => {
-                    custom_gen.set_structure_starts(self.chunks[mid].get_proto_chunk_mut());
-                    self.chunks[mid].get_proto_chunk_mut().stage = StagedChunkEnum::StructureStart;
+            }
+            StagedChunkEnum::Biomes => {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenStageBiomes);
+                match generator {
+                    generator::WorldGenerator::Noise(noise_gen) => {
+                        self.chunks[mid]
+                            .get_proto_chunk_mut()
+                            .step_to_biomes(noise_gen);
+                    }
+                    generator::WorldGenerator::Flat(flat_gen) => {
+                        flat_gen.step_to_biomes(self.chunks[mid].get_proto_chunk_mut());
+                    }
+                    generator::WorldGenerator::Custom(custom_gen) => {
+                        custom_gen.step_to_biomes(self.chunks[mid].get_proto_chunk_mut());
+                    }
                 }
-            },
-            StagedChunkEnum::StructureReferences => match generator {
-                generator::WorldGenerator::Noise(noise_gen) => {
-                    self.chunks[mid]
-                        .get_proto_chunk_mut()
-                        .set_structure_references(noise_gen);
+            }
+            StagedChunkEnum::Noise => {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenStageNoise);
+                match generator {
+                    generator::WorldGenerator::Noise(noise_gen) => {
+                        self.chunks[mid]
+                            .get_proto_chunk_mut()
+                            .step_to_noise(noise_gen);
+                    }
+                    generator::WorldGenerator::Flat(flat_gen) => {
+                        flat_gen.step_to_noise(self.chunks[mid].get_proto_chunk_mut());
+                    }
+                    generator::WorldGenerator::Custom(custom_gen) => {
+                        custom_gen.step_to_noise(self.chunks[mid].get_proto_chunk_mut());
+                    }
                 }
-                generator::WorldGenerator::Flat(_) => {
-                    self.chunks[mid].get_proto_chunk_mut().stage =
-                        StagedChunkEnum::StructureReferences;
+            }
+            StagedChunkEnum::Surface => {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenStageSurface);
+                match generator {
+                    generator::WorldGenerator::Noise(noise_gen) => {
+                        let surface_biomes = self
+                            .surface_biomes
+                            .take()
+                            .expect("surface stage requires a complete biome neighborhood");
+                        self.chunks[mid]
+                            .get_proto_chunk_mut()
+                            .step_to_surface(noise_gen, &surface_biomes);
+                    }
+                    generator::WorldGenerator::Flat(flat_gen) => {
+                        flat_gen.step_to_surface(self.chunks[mid].get_proto_chunk_mut());
+                    }
+                    generator::WorldGenerator::Custom(custom_gen) => {
+                        custom_gen.step_to_surface(self.chunks[mid].get_proto_chunk_mut());
+                    }
                 }
-                generator::WorldGenerator::Custom(custom_gen) => {
-                    custom_gen.set_structure_references(self.chunks[mid].get_proto_chunk_mut());
-                    self.chunks[mid].get_proto_chunk_mut().stage =
-                        StagedChunkEnum::StructureReferences;
+            }
+            StagedChunkEnum::Carvers => {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenStageCarvers);
+                match generator {
+                    generator::WorldGenerator::Noise(noise_gen) => {
+                        self.chunks[mid]
+                            .get_proto_chunk_mut()
+                            .step_to_carvers(noise_gen);
+                    }
+                    generator::WorldGenerator::Flat(flat_gen) => {
+                        flat_gen.step_to_carvers(self.chunks[mid].get_proto_chunk_mut());
+                    }
+                    generator::WorldGenerator::Custom(custom_gen) => {
+                        custom_gen.step_to_carvers(self.chunks[mid].get_proto_chunk_mut());
+                    }
                 }
-            },
-            StagedChunkEnum::Biomes => match generator {
-                generator::WorldGenerator::Noise(noise_gen) => {
-                    self.chunks[mid]
-                        .get_proto_chunk_mut()
-                        .step_to_biomes(noise_gen);
+            }
+            StagedChunkEnum::Features => {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenStageFeatures);
+                match generator {
+                    generator::WorldGenerator::Noise(noise_gen) => {
+                        ProtoChunk::generate_features_and_structure(
+                            self,
+                            block_registry,
+                            &noise_gen.random_config,
+                        );
+                    }
+                    generator::WorldGenerator::Flat(_) => {
+                        self.chunks[mid].get_proto_chunk_mut().stage = StagedChunkEnum::Features;
+                    }
+                    generator::WorldGenerator::Custom(custom_gen) => {
+                        custom_gen.step_to_features(self, block_registry);
+                    }
                 }
-                generator::WorldGenerator::Flat(flat_gen) => {
-                    flat_gen.step_to_biomes(self.chunks[mid].get_proto_chunk_mut());
-                }
-                generator::WorldGenerator::Custom(custom_gen) => {
-                    custom_gen.step_to_biomes(self.chunks[mid].get_proto_chunk_mut());
-                }
-            },
-            StagedChunkEnum::Noise => match generator {
-                generator::WorldGenerator::Noise(noise_gen) => {
-                    self.chunks[mid]
-                        .get_proto_chunk_mut()
-                        .step_to_noise(noise_gen);
-                }
-                generator::WorldGenerator::Flat(flat_gen) => {
-                    flat_gen.step_to_noise(self.chunks[mid].get_proto_chunk_mut());
-                }
-                generator::WorldGenerator::Custom(custom_gen) => {
-                    custom_gen.step_to_noise(self.chunks[mid].get_proto_chunk_mut());
-                }
-            },
-            StagedChunkEnum::Surface => match generator {
-                generator::WorldGenerator::Noise(noise_gen) => {
-                    let surface_biomes = self
-                        .surface_biomes
-                        .take()
-                        .expect("surface stage requires a complete biome neighborhood");
-                    self.chunks[mid]
-                        .get_proto_chunk_mut()
-                        .step_to_surface(noise_gen, &surface_biomes);
-                }
-                generator::WorldGenerator::Flat(flat_gen) => {
-                    flat_gen.step_to_surface(self.chunks[mid].get_proto_chunk_mut());
-                }
-                generator::WorldGenerator::Custom(custom_gen) => {
-                    custom_gen.step_to_surface(self.chunks[mid].get_proto_chunk_mut());
-                }
-            },
-            StagedChunkEnum::Carvers => match generator {
-                generator::WorldGenerator::Noise(noise_gen) => {
-                    self.chunks[mid]
-                        .get_proto_chunk_mut()
-                        .step_to_carvers(noise_gen);
-                }
-                generator::WorldGenerator::Flat(flat_gen) => {
-                    flat_gen.step_to_carvers(self.chunks[mid].get_proto_chunk_mut());
-                }
-                generator::WorldGenerator::Custom(custom_gen) => {
-                    custom_gen.step_to_carvers(self.chunks[mid].get_proto_chunk_mut());
-                }
-            },
-            StagedChunkEnum::Features => match generator {
-                generator::WorldGenerator::Noise(noise_gen) => {
-                    ProtoChunk::generate_features_and_structure(
-                        self,
-                        block_registry,
-                        &noise_gen.random_config,
-                    );
-                }
-                generator::WorldGenerator::Flat(_) => {
-                    self.chunks[mid].get_proto_chunk_mut().stage = StagedChunkEnum::Features;
-                }
-                generator::WorldGenerator::Custom(custom_gen) => {
-                    custom_gen.step_to_features(self, block_registry);
-                }
-            },
+            }
             StagedChunkEnum::Lighting => {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenStageLighting);
                 thread_local! {
                     static LIGHT_ENGINE: std::cell::RefCell<crate::lighting::LightEngine> =
                         std::cell::RefCell::new(crate::lighting::LightEngine::new());
@@ -755,9 +783,12 @@ impl Cache {
                 }
             }
             StagedChunkEnum::Spawn => {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenStageSpawn);
                 ProtoChunk::spawn_mobs(self, block_registry);
             }
             StagedChunkEnum::Full => {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenStageFull);
+                pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::ChunksGenerated);
                 let chunk = self.chunks[mid].get_proto_chunk_mut();
                 debug_assert_eq!(chunk.stage, StagedChunkEnum::Spawn);
                 chunk.stage = StagedChunkEnum::Full;

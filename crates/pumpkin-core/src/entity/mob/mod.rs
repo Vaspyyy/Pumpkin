@@ -15,6 +15,7 @@ use crate::entity::ai::goal::{
     Controls, GoalReach, escape_danger::EscapeDangerGoal, goal_selector::GoalSelector,
 };
 use crate::entity::ai::sensing::Sensing;
+use crate::entity::atomic::{AtomicBlockPos, AtomicOptUuid};
 use crate::entity::living::prevents_armor_change;
 use crate::entity::mob::spawn::SpawnRuleLevel;
 use crate::entity::player::Player;
@@ -30,7 +31,6 @@ use crate::world::brightness::DAYLIGHT_BRIGHTNESS;
 use crate::world::entity_islands::{self, AuditedReach};
 use crate::world::game_event::notified_area;
 use crate::world::natural_spawner::is_valid_spawn_floor;
-use crossbeam::atomic::AtomicCell;
 use pumpkin_data::attributes::Attributes;
 use pumpkin_data::damage::DamageType;
 use pumpkin_data::data_component_impl::{AttackRangeImpl, EquipmentSlot, EquippableImpl};
@@ -162,6 +162,7 @@ pub struct MobEntity {
     /// Move and look controls lock this while held, so never lock a control while holding it.
     pub navigator: std::sync::Mutex<Navigator>,
     pending_navigation_updates: crossbeam::queue::SegQueue<(BlockPos, Uuid, u64)>,
+    last_checked_nav_seq: std::sync::atomic::AtomicU64,
     pub target: std::sync::Mutex<Option<Weak<dyn EntityBase>>>,
     // Opt-in species initialize their brain before exposing the mob.
     pub(in crate::entity) use_brain_attack_target: bool,
@@ -174,13 +175,13 @@ pub struct MobEntity {
     brain_memory_clear_requested: AtomicBool,
     brain_refresh_requested: AtomicBool,
     removal_cleanup_done: AtomicBool,
-    pub position_target: AtomicCell<BlockPos>,
+    pub position_target: AtomicBlockPos,
     pub position_target_range: AtomicI32,
     /// Set while a leash holds the home, so dropping the leash clears it.
     was_leashed: AtomicBool,
     pub love_ticks: AtomicI32,
     pub breeding_cooldown: AtomicI32,
-    pub breeder: AtomicCell<Option<Uuid>>,
+    pub breeder: AtomicOptUuid,
     pub persistence_required: AtomicBool,
     pub death_loot_table: std::sync::Mutex<Option<String>>,
     pub death_loot_table_seed: AtomicI64,
@@ -362,6 +363,7 @@ impl MobEntity {
             target_selector: GoalSelector::default(),
             navigator: std::sync::Mutex::new(Navigator::default()),
             pending_navigation_updates: crossbeam::queue::SegQueue::new(),
+            last_checked_nav_seq: std::sync::atomic::AtomicU64::new(0),
             target: std::sync::Mutex::new(None),
             use_brain_attack_target: false,
             look_control: std::sync::Mutex::new(Box::new(LookControl::default())),
@@ -373,12 +375,12 @@ impl MobEntity {
             brain_memory_clear_requested: AtomicBool::new(false),
             brain_refresh_requested: AtomicBool::new(false),
             removal_cleanup_done: AtomicBool::new(false),
-            position_target: AtomicCell::new(BlockPos::ZERO),
+            position_target: AtomicBlockPos::new(BlockPos::ZERO),
             position_target_range: AtomicI32::new(-1),
             was_leashed: AtomicBool::new(false),
             love_ticks: AtomicI32::new(0),
             breeding_cooldown: AtomicI32::new(0),
-            breeder: AtomicCell::new(None),
+            breeder: AtomicOptUuid::new(None),
             persistence_required: AtomicBool::new(false),
             death_loot_table: std::sync::Mutex::new(None),
             death_loot_table_seed: AtomicI64::new(0),
@@ -502,6 +504,7 @@ impl MobEntity {
         (self.mob_flags.load(Relaxed) & Self::AI_DISABLED_FLAG) != 0
     }
 
+    #[cfg(test)]
     pub(crate) fn on_navigation_block_changed(
         &self,
         position: BlockPos,
@@ -514,7 +517,11 @@ impl MobEntity {
     }
 
     pub(crate) fn process_navigation_updates(&self) {
-        if self.pending_navigation_updates.is_empty() {
+        let has_direct = !self.pending_navigation_updates.is_empty();
+        let world = self.living_entity.entity.world.load();
+        let world_seq = world.navigation_change_sequence.load(Ordering::Acquire);
+        let has_world_changes = world_seq != self.last_checked_nav_seq.load(Relaxed);
+        if !has_direct && !has_world_changes {
             return;
         }
         let mut navigator = match self.navigator.try_lock() {
@@ -522,7 +529,45 @@ impl MobEntity {
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
-        self.apply_navigation_updates(&mut navigator);
+        if has_direct {
+            self.apply_navigation_updates(&mut navigator);
+        }
+        if has_world_changes {
+            let needs_check = navigator
+                .get_path()
+                .and_then(|path| (!path.is_done()).then_some(path.world_change).flatten());
+            if let Some((path_world, seen_seq)) = needs_check
+                && path_world == world.uuid
+                && seen_seq < world_seq
+            {
+                let should_recompute = {
+                    let log = world
+                        .recent_navigation_changes
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if log
+                        .front()
+                        .is_some_and(|&(first_seq, _)| first_seq > seen_seq + 1)
+                    {
+                        true
+                    } else {
+                        let start_idx = log.partition_point(|&(seq, _)| seq <= seen_seq);
+                        let mut hit = false;
+                        for &(_, pos) in log.iter().skip(start_idx) {
+                            if navigator.should_recompute_path(&self.living_entity, pos) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        hit
+                    }
+                };
+                if should_recompute {
+                    navigator.recompute_path(&self.living_entity);
+                }
+            }
+            self.last_checked_nav_seq.store(world_seq, Relaxed);
+        }
     }
 
     fn apply_navigation_updates(&self, navigator: &mut Navigator) {
@@ -545,6 +590,7 @@ impl MobEntity {
 
     /// Vanilla `Mob.serverAiStep`: sensing, goals, navigation and controls.
     pub fn server_ai_step(&self, mob: &dyn Mob, caller: &dyn EntityBase) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobServerAiStep);
         self.living_entity.no_action_time.fetch_add(1, Relaxed);
         let tick_count = self.living_entity.entity.tick_count.load(Relaxed);
         let entity_id = self.living_entity.entity.entity_id;
@@ -556,15 +602,19 @@ impl MobEntity {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .tick();
 
-        if (tick_count + entity_id) % 2 != 0 && tick_count > 1 {
-            GoalSelector::tick_goals(&self.target_selector, mob, false);
-            GoalSelector::tick_goals(&self.goals_selector, mob, false);
-        } else {
-            GoalSelector::tick(&self.target_selector, mob);
-            GoalSelector::tick(&self.goals_selector, mob);
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobGoalSelectorTick);
+            if (tick_count + entity_id) % 2 != 0 && tick_count > 1 {
+                GoalSelector::tick_goals(&self.target_selector, mob, false);
+                GoalSelector::tick_goals(&self.goals_selector, mob, false);
+            } else {
+                GoalSelector::tick(&self.target_selector, mob);
+                GoalSelector::tick(&self.goals_selector, mob);
+            }
         }
 
         let navigation_target = {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobNavigatorTick);
             let mut navigator = self
                 .navigator
                 .lock()
@@ -594,25 +644,28 @@ impl MobEntity {
         mob.custom_server_ai_step(caller);
 
         {
-            let mut move_control = self
-                .move_control
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            move_control.tick(mob);
-        };
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobControlsTick);
+            {
+                let mut move_control = self
+                    .move_control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                move_control.tick(mob);
+            };
 
-        if mob.ticks_look_control() {
-            let mut look_control = self
-                .look_control
+            if mob.ticks_look_control() {
+                let mut look_control = self
+                    .look_control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                look_control.tick(mob);
+            }
+
+            self.jump_control
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            look_control.tick(mob);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tick(mob);
         }
-
-        self.jump_control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tick(mob);
     }
 
     pub fn clear_ai_goals(&self, mob: &dyn Mob) {
@@ -864,6 +917,7 @@ impl MobEntity {
     }
 
     pub fn tick_brain(&self, mob: &dyn Mob) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobBrainTick);
         let world = self.living_entity.entity.world.load_full();
         if self.run_brain_callbacks(mob, &world, Brain::begin_tick) == BrainCallbackResult::Complete
             && self.brain_refresh_requested.swap(false, Ordering::AcqRel)
@@ -1381,6 +1435,7 @@ impl MobEntity {
     }
 
     pub fn check_despawn(&self, mob: &dyn Mob) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobCheckDespawn);
         let entity = &self.living_entity.entity;
 
         let world = entity.world.load();
@@ -1604,7 +1659,7 @@ pub(crate) fn game_event_listener_links(
     links.extend(
         world
             .entity_index
-            .listeners(world.entities.load_full(), area)
+            .listeners(&world.entities, area)
             .map(|other| other.get_entity().entity_id),
     );
 }
@@ -3226,6 +3281,10 @@ pub trait Mob: EntityBase + Send + Sync {
         false
     }
 
+    fn mob_is_potentially_collidable(&self) -> bool {
+        false
+    }
+
     fn mob_max_passengers(&self) -> usize {
         1
     }
@@ -3299,6 +3358,10 @@ impl<T: Mob + Send + 'static> EntityBase for T {
 
     fn is_collidable(&self, entity: Option<&dyn EntityBase>) -> bool {
         self.mob_is_collidable(entity)
+    }
+
+    fn is_potentially_collidable(&self) -> bool {
+        self.mob_is_potentially_collidable()
     }
 
     fn max_passengers(&self) -> usize {

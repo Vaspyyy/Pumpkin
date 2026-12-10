@@ -13,6 +13,7 @@ use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::random::{RandomDeriverImpl, RandomImpl};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,6 +107,8 @@ pub enum PoolElementKind {
         template: String,
         /// Resolved template, loaded once when the pool element is created.
         resolved_template: Option<Arc<StructureTemplate>>,
+        /// Pre-resolved static metadata (size + jigsaw blocks) to avoid repeated PHF lookups.
+        static_meta: Option<&'static pumpkin_data::structure_metadata::StaticStructureMetadata>,
         processors: ProcessorListRef,
         legacy: bool,
     },
@@ -208,10 +211,13 @@ impl RawPoolElement {
             }
         };
         let resolved_template = crate::generation::structure::template::get_template(&location);
+        let static_meta =
+            pumpkin_data::structure_metadata::StaticStructureMetadataList::get(&location);
         (
             PoolElementKind::Single {
                 template: location,
                 resolved_template,
+                static_meta,
                 processors,
                 legacy,
             },
@@ -294,6 +300,7 @@ impl PoolElement {
                     resolved_template,
                     processors,
                     legacy,
+                    ..
                 } => {
                     let st = resolved_template.as_ref().map_or_else(
                         || crate::generation::structure::template::get_template(template),
@@ -337,17 +344,17 @@ impl PoolElementKind {
             Self::Single {
                 template,
                 resolved_template,
+                static_meta,
                 ..
             } => resolved_template.as_ref().map_or_else(
                 || {
-                    pumpkin_data::structure_metadata::StaticStructureMetadataList::get(template)
-                        .map_or_else(
-                            || {
-                                crate::generation::structure::template::get_template(template)
-                                    .map(|t| t.size.y)
-                            },
-                            |meta| Some(meta.size[1]),
-                        )
+                    static_meta.map_or_else(
+                        || {
+                            crate::generation::structure::template::get_template(template)
+                                .map(|t| t.size.y)
+                        },
+                        |meta| Some(meta.size[1]),
+                    )
                 },
                 |t| Some(t.size.y),
             ),
@@ -363,18 +370,18 @@ impl PoolElementKind {
             Self::Single {
                 template,
                 resolved_template,
+                static_meta,
                 ..
             } => {
                 let size = resolved_template.as_ref().map_or_else(
                     || {
-                        pumpkin_data::structure_metadata::StaticStructureMetadataList::get(template)
-                            .map_or_else(
-                                || {
-                                    crate::generation::structure::template::get_template(template)
-                                        .map(|t| t.size)
-                                },
-                                |meta| Some(Vector3::new(meta.size[0], meta.size[1], meta.size[2])),
-                            )
+                        static_meta.map_or_else(
+                            || {
+                                crate::generation::structure::template::get_template(template)
+                                    .map(|t| t.size)
+                            },
+                            |meta| Some(Vector3::new(meta.size[0], meta.size[1], meta.size[2])),
+                        )
                     },
                     |t| Some(t.size),
                 );
@@ -413,6 +420,72 @@ impl PoolElementKind {
         }
     }
 
+    pub fn get_shuffled_jigsaw_blocks_into(
+        &self,
+        offset: BlockPos,
+        rotation: pumpkin_data::Rotation,
+        random: &mut pumpkin_util::random::RandomGenerator,
+        out: &mut Vec<JigsawBlock>,
+    ) {
+        out.clear();
+        match self {
+            Self::Single {
+                template,
+                resolved_template,
+                static_meta,
+                ..
+            } => {
+                if let Some(meta) = static_meta {
+                    out.extend(meta.jigsaws.iter().map(JigsawBlock::from));
+                } else if let Some(template) = resolved_template {
+                    out.extend_from_slice(template.jigsaw_blocks());
+                } else if let Some(template) =
+                    crate::generation::structure::template::get_template(template)
+                {
+                    out.extend_from_slice(template.jigsaw_blocks());
+                } else {
+                    return;
+                }
+
+                for i in (1..out.len()).rev() {
+                    let j = random.next_bounded_i32(i as i32 + 1) as usize;
+                    out.swap(i, j);
+                }
+                if out.len() > 1 {
+                    let first_prio = out[0].selection_priority;
+                    if out[1..].iter().any(|j| j.selection_priority != first_prio) {
+                        out.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
+                    }
+                }
+                for jigsaw in out.iter_mut() {
+                    let rotated_pos = super::jigsaw_placement::rotate_pos(jigsaw.pos.0, rotation);
+                    jigsaw.pos = offset.add(rotated_pos.x, rotated_pos.y, rotated_pos.z);
+                    jigsaw.facing =
+                        super::jigsaw_placement::rotate_direction(jigsaw.facing, rotation);
+                    jigsaw.up = super::jigsaw_placement::rotate_direction(jigsaw.up, rotation);
+                }
+            }
+            Self::List(elements) => {
+                if let Some(first) = elements.first() {
+                    first.get_shuffled_jigsaw_blocks_into(offset, rotation, random, out);
+                }
+            }
+            Self::Feature(_) => out.push(JigsawBlock {
+                pos: offset,
+                name: Cow::Borrowed("minecraft:bottom"),
+                target: Cow::Borrowed("minecraft:empty"),
+                pool: Cow::Borrowed("minecraft:empty"),
+                final_state: Cow::Borrowed("minecraft:air"),
+                joint: JigsawJointType::Rollable,
+                facing: pumpkin_util::BlockDirection::Down,
+                up: pumpkin_util::BlockDirection::South,
+                selection_priority: 0,
+                placement_priority: 0,
+            }),
+            Self::Empty => {}
+        }
+    }
+
     #[must_use]
     pub fn get_shuffled_jigsaw_blocks(
         &self,
@@ -420,57 +493,9 @@ impl PoolElementKind {
         rotation: pumpkin_data::Rotation,
         random: &mut pumpkin_util::random::RandomGenerator,
     ) -> Vec<JigsawBlock> {
-        match self {
-            Self::Single {
-                template,
-                resolved_template,
-                ..
-            } => {
-                let mut jigsaws: Vec<JigsawBlock> = if let Some(meta) =
-                    pumpkin_data::structure_metadata::StaticStructureMetadataList::get(template)
-                {
-                    meta.jigsaws.iter().map(JigsawBlock::from).collect()
-                } else if let Some(template) = resolved_template {
-                    template.jigsaw_blocks().to_vec()
-                } else if let Some(template) =
-                    crate::generation::structure::template::get_template(template)
-                {
-                    template.jigsaw_blocks().to_vec()
-                } else {
-                    return Vec::new();
-                };
-
-                for i in (1..jigsaws.len()).rev() {
-                    let j = random.next_bounded_i32(i as i32 + 1) as usize;
-                    jigsaws.swap(i, j);
-                }
-                jigsaws.sort_by_key(|j| std::cmp::Reverse(j.selection_priority));
-                for jigsaw in &mut jigsaws {
-                    let rotated_pos = super::jigsaw_placement::rotate_pos(jigsaw.pos.0, rotation);
-                    jigsaw.pos = offset.add(rotated_pos.x, rotated_pos.y, rotated_pos.z);
-                    jigsaw.facing =
-                        super::jigsaw_placement::rotate_direction(jigsaw.facing, rotation);
-                    jigsaw.up = super::jigsaw_placement::rotate_direction(jigsaw.up, rotation);
-                }
-                jigsaws
-            }
-            Self::List(elements) => elements.first().map_or_else(Vec::new, |e| {
-                e.get_shuffled_jigsaw_blocks(offset, rotation, random)
-            }),
-            Self::Feature(_) => vec![JigsawBlock {
-                pos: offset,
-                name: "minecraft:bottom".to_string(),
-                target: "minecraft:empty".to_string(),
-                pool: "minecraft:empty".to_string(),
-                final_state: "minecraft:air".to_string(),
-                joint: JigsawJointType::Rollable,
-                facing: pumpkin_util::BlockDirection::Down,
-                up: pumpkin_util::BlockDirection::South,
-                selection_priority: 0,
-                placement_priority: 0,
-            }],
-            Self::Empty => Vec::new(),
-        }
+        let mut jigsaws = Vec::new();
+        self.get_shuffled_jigsaw_blocks_into(offset, rotation, random, &mut jigsaws);
+        jigsaws
     }
 }
 
@@ -516,6 +541,17 @@ impl PoolElement {
     #[must_use]
     pub fn get_bounding_box(&self, offset: BlockPos, rotation: pumpkin_data::Rotation) -> BlockBox {
         self.kind.get_bounding_box(offset, rotation)
+    }
+
+    pub fn get_shuffled_jigsaw_blocks_into(
+        &self,
+        offset: BlockPos,
+        rotation: pumpkin_data::Rotation,
+        random: &mut pumpkin_util::random::RandomGenerator,
+        out: &mut Vec<JigsawBlock>,
+    ) {
+        self.kind
+            .get_shuffled_jigsaw_blocks_into(offset, rotation, random, out);
     }
 
     #[must_use]
@@ -617,6 +653,9 @@ impl TemplatePool {
                 PoolElementKind::Single {
                     template: (*location).to_string(),
                     resolved_template: None,
+                    static_meta: pumpkin_data::structure_metadata::StaticStructureMetadataList::get(
+                        location,
+                    ),
                     processors: proc_ref,
                     legacy: *legacy,
                 }
@@ -638,6 +677,15 @@ impl TemplatePool {
     pub fn discover(id: &str) -> Option<Arc<Self>> {
         static CACHE: std::sync::LazyLock<dashmap::DashMap<String, Arc<TemplatePool>>> =
             std::sync::LazyLock::new(dashmap::DashMap::new);
+
+        if id.contains(':') {
+            if let Some(pool) = DYNAMIC_POOLS.get(id) {
+                return Some(Arc::clone(&pool));
+            }
+            if let Some(pool) = CACHE.get(id) {
+                return Some(Arc::clone(&pool));
+            }
+        }
 
         let canonical_id = if id.contains(':') {
             id.to_string()
@@ -677,20 +725,32 @@ impl TemplatePool {
         None
     }
 
+    pub fn push_shuffled_elements(
+        &self,
+        random: &mut pumpkin_util::random::RandomGenerator,
+        out: &mut Vec<Arc<PoolElement>>,
+    ) {
+        let start = out.len();
+        for element in &self.elements {
+            out.extend(std::iter::repeat_n(
+                Arc::clone(element),
+                element.weight as usize,
+            ));
+        }
+        let slice = &mut out[start..];
+        for index in (1..slice.len()).rev() {
+            let other = random.next_bounded_i32(index as i32 + 1) as usize;
+            slice.swap(index, other);
+        }
+    }
+
     #[must_use]
     pub fn get_shuffled_elements(
         &self,
         random: &mut pumpkin_util::random::RandomGenerator,
     ) -> Vec<Arc<PoolElement>> {
-        let mut elements = self
-            .elements
-            .iter()
-            .flat_map(|element| std::iter::repeat_n(Arc::clone(element), element.weight as usize))
-            .collect::<Vec<_>>();
-        for index in (1..elements.len()).rev() {
-            let other = random.next_bounded_i32(index as i32 + 1) as usize;
-            elements.swap(index, other);
-        }
+        let mut elements = Vec::new();
+        self.push_shuffled_elements(random, &mut elements);
         elements
     }
 }
@@ -723,10 +783,10 @@ impl JigsawJointType {
 #[derive(Clone)]
 pub struct JigsawBlock {
     pub pos: BlockPos,
-    pub name: String,
-    pub target: String,
-    pub pool: String,
-    pub final_state: String,
+    pub name: Cow<'static, str>,
+    pub target: Cow<'static, str>,
+    pub pool: Cow<'static, str>,
+    pub final_state: Cow<'static, str>,
     pub joint: JigsawJointType,
     pub facing: pumpkin_util::BlockDirection,
     pub up: pumpkin_util::BlockDirection,
@@ -776,13 +836,18 @@ impl JigsawBlock {
 
         Some(Self {
             pos: BlockPos(block.pos),
-            name: nbt.get_string("name").unwrap_or_default().to_string(),
-            target: nbt.get_string("target").unwrap_or_default().to_string(),
-            pool: nbt.get_string("pool").unwrap_or_default().to_string(),
+            name: nbt
+                .get_string("name")
+                .map_or(Cow::Borrowed(""), |s| Cow::Owned(s.to_string())),
+            target: nbt
+                .get_string("target")
+                .map_or(Cow::Borrowed(""), |s| Cow::Owned(s.to_string())),
+            pool: nbt
+                .get_string("pool")
+                .map_or(Cow::Borrowed(""), |s| Cow::Owned(s.to_string())),
             final_state: nbt
                 .get_string("final_state")
-                .unwrap_or_default()
-                .to_string(),
+                .map_or(Cow::Borrowed(""), |s| Cow::Owned(s.to_string())),
             joint: JigsawJointType::from_str(nbt.get_string("joint").unwrap_or_default()),
             facing,
             up,
@@ -809,10 +874,10 @@ impl From<&pumpkin_data::structure_metadata::StaticJigsawBlock> for JigsawBlock 
                 static_jigsaw.pos[1],
                 static_jigsaw.pos[2],
             )),
-            name: static_jigsaw.name.to_string(),
-            target: static_jigsaw.target.to_string(),
-            pool: static_jigsaw.pool.to_string(),
-            final_state: static_jigsaw.final_state.to_string(),
+            name: Cow::Borrowed(static_jigsaw.name),
+            target: Cow::Borrowed(static_jigsaw.target),
+            pool: Cow::Borrowed(static_jigsaw.pool),
+            final_state: Cow::Borrowed(static_jigsaw.final_state),
             joint: match static_jigsaw.joint {
                 pumpkin_data::structure_metadata::StaticJigsawJointType::Aligned => {
                     JigsawJointType::Aligned

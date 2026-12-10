@@ -96,6 +96,21 @@ pub struct GenerationSchedule {
     generation_pool: Arc<rayon::ThreadPool>,
 }
 
+/// Shared bounded `ChunkGen` Rayon pool reused across all dimensions and worlds
+/// to prevent per-dimension thread oversubscription.
+static SHARED_GENERATION_POOL: std::sync::LazyLock<Arc<rayon::ThreadPool>> =
+    std::sync::LazyLock::new(|| {
+        let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let threads = (cpus / 2).clamp(2, 8);
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("ChunkGen-{i}"))
+                .build()
+                .expect("Failed to build Chunk Generation ThreadPool"),
+        )
+    });
+
 impl GenerationSchedule {
     fn publish_chunk(&self, pos: ChunkPos, chunk: SyncChunk) -> Option<SyncChunk> {
         let previous = self.public_chunk_map.insert(pos, chunk);
@@ -150,14 +165,8 @@ impl GenerationSchedule {
         ));
 
         let cpus = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let gen_threads = (cpus / 2).clamp(2, 16);
-        let generation_pool = Arc::new(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(gen_threads)
-                .thread_name(|i| format!("ChunkGen-{i}"))
-                .build()
-                .expect("Failed to build Chunk Generation ThreadPool"),
-        );
+        let gen_threads = (cpus / 2).clamp(2, 8);
+        let generation_pool = Arc::clone(&SHARED_GENERATION_POOL);
         let max_in_flight = (gen_threads * 2) as u16;
 
         let level_sched = level;
@@ -1547,6 +1556,9 @@ impl GenerationSchedule {
                         );
 
                         if node.stage == StagedChunkEnum::Surface {
+                            pumpkin_profiler::profile_scope!(
+                                pumpkin_profiler::SpanId::ChunkGenSurfaceBiomeSnapshot
+                            );
                             let mut neighborhood =
                                 SurfaceBiomeNeighborhood::new(node.pos.x, node.pos.y);
                             for dx in -1..=1 {

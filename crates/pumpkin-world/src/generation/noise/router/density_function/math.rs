@@ -5,7 +5,7 @@ use pumpkin_util::math::vector3::Vector3;
 
 use crate::generation::noise::router::{
     chunk_noise_router::{ChunkNoiseFunctionComponent, StaticChunkNoiseFunctionComponentImpl},
-    density_volume::{DensityBuffer, DensityVolume},
+    density_volume::{DensityBuffer, DensityVolume, SubBox},
 };
 
 use super::{NoiseFunctionComponentRange, StaticIndependentChunkNoiseFunctionComponentImpl};
@@ -213,6 +213,7 @@ impl StaticChunkNoiseFunctionComponentImpl for Binary {
         }
     }
 
+    #[expect(clippy::too_many_lines)]
     fn sample_volume(
         &self,
         component_stack: &mut [ChunkNoiseFunctionComponent],
@@ -224,27 +225,202 @@ impl StaticChunkNoiseFunctionComponentImpl for Binary {
             buffer,
             volume,
         );
-        match self.data.operation {
-            BinaryOperation::Mul => {
-                if buffer.iter().all(|&v| v == 0.0) {
+        if let Some(c) =
+            ChunkNoiseFunctionComponent::constant_value_at(component_stack, self.input2_index)
+        {
+            match self.data.operation {
+                BinaryOperation::Add => {
+                    if c != 0.0 {
+                        for value in buffer.iter_mut() {
+                            *value += c;
+                        }
+                    }
+                }
+                BinaryOperation::Sub => {
+                    if c != 0.0 {
+                        for value in buffer.iter_mut() {
+                            *value -= c;
+                        }
+                    }
+                }
+                BinaryOperation::Mul => {
+                    if c == 0.0 {
+                        buffer.fill(0.0);
+                    } else if c != 1.0 {
+                        for value in buffer.iter_mut() {
+                            *value *= c;
+                        }
+                    }
+                }
+                BinaryOperation::Div => {
+                    if c != 1.0 {
+                        for value in buffer.iter_mut() {
+                            if *value != 0.0 {
+                                *value /= c;
+                            }
+                        }
+                    }
+                }
+                BinaryOperation::Min => {
+                    for value in buffer.iter_mut() {
+                        *value = value.min(c);
+                    }
+                }
+                BinaryOperation::Max => {
+                    for value in buffer.iter_mut() {
+                        *value = value.max(c);
+                    }
+                }
+                BinaryOperation::Pow => {
+                    let c64 = f64::from(c);
+                    for value in buffer.iter_mut() {
+                        *value = f64::from(*value).powf(c64) as f32;
+                    }
+                }
+            }
+            return;
+        }
+
+        let active_box = match self.data.operation {
+            BinaryOperation::Mul | BinaryOperation::Div => {
+                let mut b = SubBox::empty();
+                let mut idx = 0usize;
+                for z in 0..volume.size_z {
+                    for x in 0..volume.size_x {
+                        let mut lo = usize::MAX;
+                        let mut hi = 0usize;
+                        let mut hits = 0usize;
+                        for y in 0..volume.size_y {
+                            if buffer[idx] != 0.0 {
+                                if y < lo {
+                                    lo = y;
+                                }
+                                hi = y;
+                                hits += 1;
+                            }
+                            idx += 1;
+                        }
+                        if hits > 0 {
+                            b.include_y_span(x, z, lo, hi, hits);
+                        }
+                    }
+                }
+                if b.count == 0 {
                     buffer.fill(0.0);
                     return;
                 }
+                Some(b)
             }
             BinaryOperation::Min => {
                 let input2_min = component_stack[self.input2_index].min();
-                if buffer.iter().all(|&v| v < input2_min) {
+                let mut b = SubBox::empty();
+                let mut idx = 0usize;
+                for z in 0..volume.size_z {
+                    for x in 0..volume.size_x {
+                        let mut lo = usize::MAX;
+                        let mut hi = 0usize;
+                        let mut hits = 0usize;
+                        for y in 0..volume.size_y {
+                            if buffer[idx] >= input2_min {
+                                if y < lo {
+                                    lo = y;
+                                }
+                                hi = y;
+                                hits += 1;
+                            }
+                            idx += 1;
+                        }
+                        if hits > 0 {
+                            b.include_y_span(x, z, lo, hi, hits);
+                        }
+                    }
+                }
+                if b.count == 0 {
                     return;
                 }
+                Some(b)
             }
             BinaryOperation::Max => {
                 let input2_max = component_stack[self.input2_index].max();
-                if buffer.iter().all(|&v| v > input2_max) {
+                let mut b = SubBox::empty();
+                let mut idx = 0usize;
+                for z in 0..volume.size_z {
+                    for x in 0..volume.size_x {
+                        let mut lo = usize::MAX;
+                        let mut hi = 0usize;
+                        let mut hits = 0usize;
+                        for y in 0..volume.size_y {
+                            if buffer[idx] <= input2_max {
+                                if y < lo {
+                                    lo = y;
+                                }
+                                hi = y;
+                                hits += 1;
+                            }
+                            idx += 1;
+                        }
+                        if hits > 0 {
+                            b.include_y_span(x, z, lo, hi, hits);
+                        }
+                    }
+                }
+                if b.count == 0 {
                     return;
                 }
+                Some(b)
             }
-            _ => {}
+            _ => None,
+        };
+
+        if let Some(sub_box) = active_box {
+            let sub_vol = sub_box.sub_volume(volume);
+            if sub_vol.size() < volume.size() {
+                let mut input2 = DensityBuffer::acquire(&sub_vol);
+                ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                    &mut component_stack[..=self.input2_index],
+                    &mut input2,
+                    &sub_vol,
+                );
+                let mut src = 0usize;
+                for z in sub_box.min_z..=sub_box.max_z {
+                    for x in sub_box.min_x..=sub_box.max_x {
+                        let dst = volume.index_unchecked(x, sub_box.min_y, z);
+                        let dst_slice = &mut buffer[dst..dst + sub_vol.size_y];
+                        let src_slice = &input2[src..src + sub_vol.size_y];
+                        match self.data.operation {
+                            BinaryOperation::Mul => {
+                                for (v, &i2) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                                    if *v != 0.0 {
+                                        *v *= i2;
+                                    }
+                                }
+                            }
+                            BinaryOperation::Div => {
+                                for (v, &i2) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                                    if *v != 0.0 {
+                                        *v /= i2;
+                                    }
+                                }
+                            }
+                            BinaryOperation::Min => {
+                                for (v, &i2) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                                    *v = v.min(i2);
+                                }
+                            }
+                            BinaryOperation::Max => {
+                                for (v, &i2) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                                    *v = v.max(i2);
+                                }
+                            }
+                            _ => {}
+                        }
+                        src += sub_vol.size_y;
+                    }
+                }
+                return;
+            }
         }
+
         let mut input2 = DensityBuffer::acquire(volume);
         ChunkNoiseFunctionComponent::sample_volume_from_stack(
             &mut component_stack[..=self.input2_index],
@@ -264,12 +440,16 @@ impl StaticChunkNoiseFunctionComponentImpl for Binary {
             }
             BinaryOperation::Mul => {
                 for (value, &input2) in buffer.iter_mut().zip(input2.iter()) {
-                    *value *= input2;
+                    if *value != 0.0 {
+                        *value *= input2;
+                    }
                 }
             }
             BinaryOperation::Div => {
                 for (value, &input2) in buffer.iter_mut().zip(input2.iter()) {
-                    *value /= input2;
+                    if *value != 0.0 {
+                        *value /= input2;
+                    }
                 }
             }
             BinaryOperation::Min => {
@@ -465,6 +645,11 @@ impl NoiseFunctionComponentRange for Lerp {
     }
 }
 
+enum LerpInput {
+    Constant(f32),
+    SubVolume(DensityVolume, DensityBuffer),
+}
+
 impl StaticChunkNoiseFunctionComponentImpl for Lerp {
     fn sample(
         &self,
@@ -498,6 +683,7 @@ impl StaticChunkNoiseFunctionComponentImpl for Lerp {
         first + alpha * (second - first)
     }
 
+    #[expect(clippy::too_many_lines)]
     fn sample_volume(
         &self,
         component_stack: &mut [ChunkNoiseFunctionComponent],
@@ -509,27 +695,134 @@ impl StaticChunkNoiseFunctionComponentImpl for Lerp {
             buffer,
             volume,
         );
-        let mut first = DensityBuffer::acquire(volume);
-        ChunkNoiseFunctionComponent::sample_volume_from_stack(
-            &mut component_stack[..=self.first_index],
-            &mut first,
-            volume,
-        );
-        let mut second = DensityBuffer::acquire(volume);
-        ChunkNoiseFunctionComponent::sample_volume_from_stack(
-            &mut component_stack[..=self.second_index],
-            &mut second,
-            volume,
-        );
-        for ((value, first), second) in buffer.iter_mut().zip(first.iter()).zip(second.iter()) {
-            let alpha = *value;
-            *value = if alpha == 0.0 {
-                *first
-            } else if alpha == 1.0 {
-                *second
-            } else {
-                first + alpha * (second - first)
-            };
+        let mut first_box = SubBox::empty();
+        let mut second_box = SubBox::empty();
+        let mut idx = 0usize;
+        for z in 0..volume.size_z {
+            for x in 0..volume.size_x {
+                let mut f_lo = usize::MAX;
+                let mut f_hi = 0usize;
+                let mut f_hits = 0usize;
+                let mut s_lo = usize::MAX;
+                let mut s_hi = 0usize;
+                let mut s_hits = 0usize;
+                for y in 0..volume.size_y {
+                    let alpha = buffer[idx];
+                    if alpha != 1.0 {
+                        if y < f_lo {
+                            f_lo = y;
+                        }
+                        f_hi = y;
+                        f_hits += 1;
+                    }
+                    if alpha != 0.0 {
+                        if y < s_lo {
+                            s_lo = y;
+                        }
+                        s_hi = y;
+                        s_hits += 1;
+                    }
+                    idx += 1;
+                }
+                if f_hits > 0 {
+                    first_box.include_y_span(x, z, f_lo, f_hi, f_hits);
+                }
+                if s_hits > 0 {
+                    second_box.include_y_span(x, z, s_lo, s_hi, s_hits);
+                }
+            }
+        }
+
+        if second_box.count == 0 {
+            ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                &mut component_stack[..=self.first_index],
+                buffer,
+                volume,
+            );
+            return;
+        }
+        if first_box.count == 0 {
+            ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                &mut component_stack[..=self.second_index],
+                buffer,
+                volume,
+            );
+            return;
+        }
+
+        let eval_input = |stack: &mut [ChunkNoiseFunctionComponent],
+                          input_idx: usize,
+                          sub_box: &SubBox|
+         -> LerpInput {
+            if let Some(c) = ChunkNoiseFunctionComponent::constant_value_at(stack, input_idx) {
+                return LerpInput::Constant(c);
+            }
+            let sub_vol = sub_box.sub_volume(volume);
+            let mut buf = DensityBuffer::acquire(&sub_vol);
+            ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                &mut stack[..=input_idx],
+                &mut buf,
+                &sub_vol,
+            );
+            LerpInput::SubVolume(sub_vol, buf)
+        };
+
+        let first = eval_input(component_stack, self.first_index, &first_box);
+        let second = eval_input(component_stack, self.second_index, &second_box);
+
+        let mut index = 0usize;
+        for z in 0..volume.size_z {
+            for x in 0..volume.size_x {
+                for y in 0..volume.size_y {
+                    let alpha = buffer[index];
+                    buffer[index] = if alpha == 0.0 {
+                        match &first {
+                            LerpInput::Constant(c) => *c,
+                            LerpInput::SubVolume(sub_vol, buf) => {
+                                buf[sub_vol.index_unchecked(
+                                    x - first_box.min_x,
+                                    y - first_box.min_y,
+                                    z - first_box.min_z,
+                                )]
+                            }
+                        }
+                    } else if alpha == 1.0 {
+                        match &second {
+                            LerpInput::Constant(c) => *c,
+                            LerpInput::SubVolume(sub_vol, buf) => {
+                                buf[sub_vol.index_unchecked(
+                                    x - second_box.min_x,
+                                    y - second_box.min_y,
+                                    z - second_box.min_z,
+                                )]
+                            }
+                        }
+                    } else {
+                        let f = match &first {
+                            LerpInput::Constant(c) => *c,
+                            LerpInput::SubVolume(sub_vol, buf) => {
+                                buf[sub_vol.index_unchecked(
+                                    x - first_box.min_x,
+                                    y - first_box.min_y,
+                                    z - first_box.min_z,
+                                )]
+                            }
+                        };
+                        let s = match &second {
+                            LerpInput::Constant(c) => *c,
+                            LerpInput::SubVolume(sub_vol, buf) => {
+                                buf[sub_vol.index_unchecked(
+                                    x - second_box.min_x,
+                                    y - second_box.min_y,
+                                    z - second_box.min_z,
+                                )]
+                            }
+                        };
+                        f + alpha * (s - f)
+                    };
+                    index += 1;
+                }
+            }
         }
     }
 }

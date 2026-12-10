@@ -1,13 +1,12 @@
-use aes::cipher::KeyIvInit;
 use bytes::Bytes;
-use flate2::{Compress, Compression, FlushCompress, Status};
 use pumpkin_util::version::JavaMinecraftVersion;
 use thiserror::Error;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{
     Aes128Cfb8Enc, ClientPacket, CompressionLevel, CompressionThreshold, MAX_PACKET_DATA_SIZE,
-    MAX_PACKET_SIZE, PacketEncodeError, VarInt, WritingError, ser::NetworkWriteExt,
+    MAX_PACKET_SIZE, PacketEncodeError, VarInt, WritingError, deflate::ZlibCompressor,
+    ser::NetworkWriteExt,
 };
 
 // raw -> compress -> encrypt
@@ -20,8 +19,8 @@ pub struct TCPNetworkEncoder<W: AsyncWrite + Unpin> {
     cipher: Option<Aes128Cfb8Enc>,
     // compression and compression threshold
     compression: Option<(CompressionThreshold, CompressionLevel)>,
-    // Reused compressor to avoid constructing zlib state per packet.
-    compressor: Option<(CompressionLevel, Compress)>,
+    // Reused compressor to avoid constructing zlib/libdeflate state per packet.
+    compressor: Option<ZlibCompressor>,
     // Reused compression buffer to avoid allocating a new Vec for each packet.
     compression_scratch: Vec<u8>,
     frame_scratch: Vec<u8>,
@@ -46,6 +45,30 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
         self.compression = Some(compression_info);
     }
 
+    #[must_use]
+    pub const fn compression(&self) -> Option<(CompressionThreshold, CompressionLevel)> {
+        self.compression
+    }
+
+    /// Takes the reusable framing buffer for batch framing without heap reallocation.
+    #[inline]
+    pub fn take_frame_scratch(&mut self) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.frame_scratch);
+        buf.clear();
+        buf
+    }
+
+    /// Returns a framing buffer back to the encoder for reuse across batches.
+    #[inline]
+    pub fn return_frame_scratch(&mut self, mut buf: Vec<u8>) {
+        const MAX_RETAINED_SCRATCH: usize = 1024 * 1024;
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_SCRATCH {
+            buf.shrink_to(MAX_RETAINED_SCRATCH);
+        }
+        self.frame_scratch = buf;
+    }
+
     /// NOTE: Encryption can only be set; a minecraft stream cannot go back to being unencrypted
     pub fn set_encryption(&mut self, key: &[u8; 16]) -> Result<(), PacketEncodeError> {
         if self.cipher.is_some() {
@@ -53,9 +76,7 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
                 "Encryption already enabled".into(),
             ));
         }
-        let cipher = Aes128Cfb8Enc::new_from_slices(key, key)
-            .map_err(|_| PacketEncodeError::Message("Invalid key".into()))?;
-        self.cipher = Some(cipher);
+        self.cipher = Some(Aes128Cfb8Enc::new(key, key));
         Ok(())
     }
 
@@ -64,45 +85,27 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
         packet_data: &[u8],
         compression_level: CompressionLevel,
     ) -> Result<(), PacketEncodeError> {
-        self.compression_scratch.clear();
-        let reserve_hint = packet_data
-            .len()
-            .saturating_add(packet_data.len() / 16)
-            .saturating_add(64);
-        let current_capacity = self.compression_scratch.capacity();
-        if reserve_hint > current_capacity {
-            self.compression_scratch
-                .reserve(reserve_hint.saturating_sub(current_capacity));
-        }
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NetOutboundCompress);
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::NetOutboundCompressCalls);
 
-        let needs_new_compressor = match self.compressor.as_ref() {
-            Some((level, _)) => *level != compression_level,
-            None => true,
-        };
+        let needs_new_compressor = self
+            .compressor
+            .as_ref()
+            .is_none_or(|c| c.level() != compression_level.min(9));
         if needs_new_compressor {
-            self.compressor = Some((
-                compression_level,
-                Compress::new(Compression::new(compression_level), true),
-            ));
+            self.compressor = Some(ZlibCompressor::new(compression_level));
         }
 
-        let (_, compressor) = self.compressor.as_mut().ok_or_else(|| {
+        let compressor = self.compressor.as_mut().ok_or_else(|| {
             PacketEncodeError::Message("compressor must be present after initialization".into())
         })?;
-        compressor.reset();
-        let status = compressor
-            .compress_vec(
-                packet_data,
-                &mut self.compression_scratch,
-                FlushCompress::Finish,
-            )
-            .map_err(|err| PacketEncodeError::CompressionFailed(err.to_string()))?;
-
-        if !matches!(status, Status::StreamEnd) {
-            return Err(PacketEncodeError::CompressionFailed(format!(
-                "Unexpected compressor status: {status:?}"
-            )));
-        }
+        compressor
+            .compress_into(packet_data, &mut self.compression_scratch)
+            .map_err(PacketEncodeError::CompressionFailed)?;
+        pumpkin_profiler::profile_count_add!(
+            pumpkin_profiler::CounterId::NetOutboundBytesCompressed,
+            self.compression_scratch.len()
+        );
         Ok(())
     }
 
@@ -155,6 +158,11 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
     /// the cipher has already advanced and the frame cannot be retried.
     pub async fn write_frame(&mut self, frame: &mut [u8]) -> Result<(), PacketEncodeError> {
         if let Some(cipher) = &mut self.cipher {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NetOutboundEncryptWrite);
+            pumpkin_profiler::profile_count_add!(
+                pumpkin_profiler::CounterId::NetOutboundEncryptBytes,
+                frame.len()
+            );
             cipher.encrypt(frame);
         }
         self.writer
@@ -271,11 +279,165 @@ impl<W: AsyncWrite + Unpin> TCPNetworkEncoder<W> {
     }
 
     pub async fn flush(&mut self) -> Result<(), PacketEncodeError> {
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::NetOutboundFlushes);
         self.writer
             .flush()
             .await
             .map_err(|err| PacketEncodeError::Message(err.to_string()))
     }
+}
+
+/// Appends a framed (length-prefixed and, when `packet_data.len() >= threshold`, compressed)
+/// Java packet directly onto `out`.
+///
+/// Uncompressed / below-threshold packets bypass thread-local compressor state completely.
+#[allow(clippy::too_many_lines)]
+pub fn pre_frame_packet_into(
+    packet_data: &[u8],
+    compression: Option<(CompressionThreshold, CompressionLevel)>,
+    out: &mut Vec<u8>,
+) -> Result<(), PacketEncodeError> {
+    use std::cell::RefCell;
+
+    struct ThreadPreFrameState {
+        compressor: Option<ZlibCompressor>,
+        compression_scratch: Vec<u8>,
+    }
+
+    thread_local! {
+        static PRE_FRAME_STATE: RefCell<ThreadPreFrameState> = const {
+            RefCell::new(ThreadPreFrameState {
+                compressor: None,
+                compression_scratch: Vec::new(),
+            })
+        };
+    }
+
+    let data_len = packet_data.len();
+    if data_len > MAX_PACKET_DATA_SIZE {
+        return Err(PacketEncodeError::TooLong(data_len));
+    }
+
+    let data_len_var_int: VarInt = data_len.try_into().map_err(|_| {
+        PacketEncodeError::Message(format!(
+            "Packet data length is too large to fit in VarInt! ({data_len})"
+        ))
+    })?;
+
+    match compression {
+        None => {
+            let total_len = data_len_var_int.written_size() + data_len_var_int.0 as usize;
+            if total_len > MAX_PACKET_SIZE as usize {
+                return Err(PacketEncodeError::TooLong(total_len));
+            }
+            let mut header_buf = [0u8; 10];
+            let mut header_cursor = std::io::Cursor::new(&mut header_buf[..]);
+            data_len_var_int
+                .encode(&mut header_cursor)
+                .map_err(|err| PacketEncodeError::Message(err.to_string()))?;
+            let header_len = header_cursor.position() as usize;
+            out.reserve(header_len + data_len);
+            out.extend_from_slice(&header_buf[..header_len]);
+            out.extend_from_slice(packet_data);
+            Ok(())
+        }
+        Some((threshold, _)) if data_len < threshold => {
+            let zero_var_int: VarInt = 0.into();
+            let full_len: VarInt = (zero_var_int.written_size() + data_len)
+                .try_into()
+                .map_err(|_| {
+                    PacketEncodeError::Message(format!(
+                        "Full packet length is too large to fit in VarInt! ({data_len})"
+                    ))
+                })?;
+            let total_len = full_len.written_size() + full_len.0 as usize;
+            if total_len > MAX_PACKET_SIZE as usize {
+                return Err(PacketEncodeError::TooLong(total_len));
+            }
+            let mut header_buf = [0u8; 10];
+            let mut header_cursor = std::io::Cursor::new(&mut header_buf[..]);
+            full_len
+                .encode(&mut header_cursor)
+                .map_err(|err| PacketEncodeError::Message(err.to_string()))?;
+            zero_var_int
+                .encode(&mut header_cursor)
+                .map_err(|err| PacketEncodeError::Message(err.to_string()))?;
+            let header_len = header_cursor.position() as usize;
+            out.reserve(header_len + data_len);
+            out.extend_from_slice(&header_buf[..header_len]);
+            out.extend_from_slice(packet_data);
+            Ok(())
+        }
+        Some((_, level)) => PRE_FRAME_STATE.with(|cell| {
+            let mut state_guard = cell.borrow_mut();
+            let ThreadPreFrameState {
+                compressor: state_compressor,
+                compression_scratch,
+            } = &mut *state_guard;
+
+            {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NetOutboundCompress);
+                pumpkin_profiler::profile_count!(
+                    pumpkin_profiler::CounterId::NetOutboundCompressCalls
+                );
+                let needs_new = state_compressor
+                    .as_ref()
+                    .is_none_or(|c| c.level() != level.min(9));
+                if needs_new {
+                    *state_compressor = Some(ZlibCompressor::new(level));
+                }
+                let compressor = state_compressor.as_mut().ok_or_else(|| {
+                    PacketEncodeError::Message(
+                        "compressor must be present after initialization".into(),
+                    )
+                })?;
+                compressor
+                    .compress_into(packet_data, compression_scratch)
+                    .map_err(PacketEncodeError::CompressionFailed)
+            }?;
+            pumpkin_profiler::profile_count_add!(
+                pumpkin_profiler::CounterId::NetOutboundBytesCompressed,
+                compression_scratch.len()
+            );
+
+            let full_len: VarInt = (data_len_var_int.written_size() + compression_scratch.len())
+                .try_into()
+                .map_err(|_| {
+                    PacketEncodeError::Message(format!(
+                        "Full packet length is too large to fit in VarInt! ({data_len})"
+                    ))
+                })?;
+            let total_len = full_len.written_size() + full_len.0 as usize;
+            if total_len > MAX_PACKET_SIZE as usize {
+                return Err(PacketEncodeError::TooLong(total_len));
+            }
+            let mut header_buf = [0u8; 10];
+            let mut header_cursor = std::io::Cursor::new(&mut header_buf[..]);
+            full_len
+                .encode(&mut header_cursor)
+                .map_err(|err| PacketEncodeError::Message(err.to_string()))?;
+            data_len_var_int
+                .encode(&mut header_cursor)
+                .map_err(|err| PacketEncodeError::Message(err.to_string()))?;
+
+            let header_len = header_cursor.position() as usize;
+            out.reserve(header_len + compression_scratch.len());
+            out.extend_from_slice(&header_buf[..header_len]);
+            out.extend_from_slice(compression_scratch);
+            Ok(())
+        }),
+    }
+}
+
+/// Pre-frames (and compresses when `packet_data.len() >= threshold`) a serialized Java packet
+/// once so it can be sent to many recipients without per-player re-compression.
+pub fn pre_frame_packet(
+    packet_data: &[u8],
+    compression: Option<(CompressionThreshold, CompressionLevel)>,
+) -> Result<Bytes, PacketEncodeError> {
+    let mut out = Vec::new();
+    pre_frame_packet_into(packet_data, compression, &mut out)?;
+    Ok(Bytes::from(out))
 }
 
 pub fn write_packet<P: ClientPacket + ?Sized>(
@@ -295,6 +457,7 @@ pub fn serialize_packet<P: ClientPacket + ?Sized>(
     packet: &P,
     version: &JavaMinecraftVersion,
 ) -> Result<Bytes, WritingError> {
+    pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NetOutboundSerialize);
     let mut packet_buf = Vec::new();
     write_packet(packet, version, &mut packet_buf)?;
     Ok(packet_buf.into())
@@ -306,6 +469,7 @@ pub struct CompressionLevelError;
 
 #[cfg(test)]
 mod tests {
+    use aes::cipher::KeyIvInit;
     use std::io::Read;
 
     use super::*;

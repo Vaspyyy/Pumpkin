@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use decorator::TreeDecorator;
 use foliage::FoliagePlacer;
 use pumpkin_data::BlockState;
@@ -37,6 +39,33 @@ pub struct TreeNode {
     giant_trunk: bool,
 }
 
+#[derive(Default)]
+struct TreeScratch {
+    dedup: JavaBlockPosHashSet,
+    shape: Vec<bool>,
+    to_check: [JavaBlockPosHashSet; 7],
+}
+
+thread_local! {
+    static TREE_SCRATCH: RefCell<TreeScratch> = RefCell::new(TreeScratch::default());
+}
+
+fn dedup_java_order(raw: Vec<BlockPos>) -> Vec<BlockPos> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+    TREE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.dedup.clear();
+        for pos in raw {
+            scratch.dedup.insert(pos);
+        }
+        let mut out = Vec::with_capacity(scratch.dedup.len());
+        scratch.dedup.drain_into_vec(&mut out);
+        out
+    })
+}
+
 impl TreeFeature {
     pub fn generate<T: GenerationCache>(
         &self,
@@ -52,18 +81,9 @@ impl TreeFeature {
             return false;
         }
 
-        let log_positions = raw_logs
-            .into_iter()
-            .collect::<JavaBlockPosHashSet>()
-            .into_vec();
-        let root_positions = raw_roots
-            .into_iter()
-            .collect::<JavaBlockPosHashSet>()
-            .into_vec();
-        let foliage_positions = raw_foliage
-            .into_iter()
-            .collect::<JavaBlockPosHashSet>()
-            .into_vec();
+        let log_positions = dedup_java_order(raw_logs);
+        let root_positions = dedup_java_order(raw_roots);
+        let foliage_positions = dedup_java_order(raw_foliage);
 
         let mut raw_decorations = Vec::new();
         if !self.decorators.is_empty() {
@@ -86,10 +106,7 @@ impl TreeFeature {
                 );
             }
         }
-        let decorations = raw_decorations
-            .into_iter()
-            .collect::<JavaBlockPosHashSet>()
-            .into_vec();
+        let decorations = dedup_java_order(raw_decorations);
 
         Self::update_leaves(
             chunk,
@@ -102,6 +119,7 @@ impl TreeFeature {
         true
     }
 
+    #[expect(clippy::too_many_lines)]
     pub fn update_leaves<T: GenerationCache>(
         chunk: &mut T,
         logs: &[BlockPos],
@@ -130,7 +148,6 @@ impl TreeFeature {
             (max_y - min_y + 1) as usize,
             (max_z - min_z + 1) as usize,
         );
-        let mut shape = vec![false; x_span * y_span * z_span];
 
         let get_index = |x: i32, y: i32, z: i32| -> Option<usize> {
             (x >= min_x && x <= max_x && y >= min_y && y <= max_y && z >= min_z && z <= max_z).then(
@@ -141,81 +158,91 @@ impl TreeFeature {
             )
         };
 
-        for pos in roots.iter().chain(decorations.iter()) {
-            if let Some(idx) = get_index(pos.0.x, pos.0.y, pos.0.z) {
-                shape[idx] = true;
+        TREE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let TreeScratch {
+                shape, to_check, ..
+            } = &mut *scratch;
+            shape.clear();
+            shape.resize(x_span * y_span * z_span, false);
+            for bucket in to_check.iter_mut() {
+                bucket.clear();
             }
-        }
 
-        let mut to_check: [JavaBlockPosHashSet; 7] = Default::default();
-
-        for pos in logs {
-            to_check[0].insert(*pos);
-        }
-
-        let mut smallest_distance = 0;
-
-        loop {
-            while smallest_distance >= 7 || !to_check[smallest_distance].is_empty() {
-                if smallest_distance >= 7 {
-                    Self::update_shape_at_edge(
-                        chunk, &shape, min_x, min_y, min_z, x_span, y_span, z_span,
-                    );
-                    return;
-                }
-
-                let Some(pos) = to_check[smallest_distance].pop_first() else {
-                    break;
-                };
-
+            for pos in roots.iter().chain(decorations.iter()) {
                 if let Some(idx) = get_index(pos.0.x, pos.0.y, pos.0.z) {
-                    if smallest_distance != 0 {
-                        let (block, state) = chunk.get_block_and_state(&pos);
-                        if OakLeavesLikeProperties::handles_block_id(block.id) {
-                            let mut props = OakLeavesLikeProperties::from_state_id(state.id);
-                            props.distance = smallest_distance as u8;
-                            let new_state = &block.states[props.to_index() as usize];
-                            chunk.set_block_state(&pos.0, new_state);
-                        }
+                    shape[idx] = true;
+                }
+            }
+
+            for pos in logs {
+                to_check[0].insert(*pos);
+            }
+
+            let mut smallest_distance = 0;
+
+            loop {
+                while smallest_distance >= 7 || !to_check[smallest_distance].is_empty() {
+                    if smallest_distance >= 7 {
+                        Self::update_shape_at_edge(
+                            chunk, shape, min_x, min_y, min_z, x_span, y_span, z_span,
+                        );
+                        return;
                     }
 
-                    shape[idx] = true;
+                    let Some(pos) = to_check[smallest_distance].pop_first() else {
+                        break;
+                    };
 
-                    for direction in pumpkin_data::BlockDirection::all() {
-                        let offset = direction.to_offset();
-                        let neighbor_pos = pos.offset(offset);
-                        if let Some(n_idx) =
-                            get_index(neighbor_pos.0.x, neighbor_pos.0.y, neighbor_pos.0.z)
-                            && !shape[n_idx]
-                        {
-                            let (n_block, n_state) = chunk.get_block_and_state(&neighbor_pos);
-                            let distance = if n_block
-                                .has_tag(&tag::Block::MINECRAFT_PREVENTS_NEARBY_LEAF_DECAY)
+                    if let Some(idx) = get_index(pos.0.x, pos.0.y, pos.0.z) {
+                        if smallest_distance != 0 {
+                            let (block, state) = chunk.get_block_and_state(&pos);
+                            if OakLeavesLikeProperties::handles_block_id(block.id) {
+                                let mut props = OakLeavesLikeProperties::from_state_id(state.id);
+                                props.distance = smallest_distance as u8;
+                                let new_state = &block.states[props.to_index() as usize];
+                                chunk.set_block_state(&pos.0, new_state);
+                            }
+                        }
+
+                        shape[idx] = true;
+
+                        for direction in pumpkin_data::BlockDirection::all() {
+                            let offset = direction.to_offset();
+                            let neighbor_pos = pos.offset(offset);
+                            if let Some(n_idx) =
+                                get_index(neighbor_pos.0.x, neighbor_pos.0.y, neighbor_pos.0.z)
+                                && !shape[n_idx]
                             {
-                                Some(0)
-                            } else if OakLeavesLikeProperties::handles_block_id(n_block.id) {
-                                Some(
-                                    OakLeavesLikeProperties::from_state_id(n_state.id).distance
-                                        as usize,
-                                )
-                            } else {
-                                None
-                            };
+                                let (n_block, n_state) = chunk.get_block_and_state(&neighbor_pos);
+                                let distance = if n_block
+                                    .has_tag(&tag::Block::MINECRAFT_PREVENTS_NEARBY_LEAF_DECAY)
+                                {
+                                    Some(0)
+                                } else if OakLeavesLikeProperties::handles_block_id(n_block.id) {
+                                    Some(
+                                        OakLeavesLikeProperties::from_state_id(n_state.id).distance
+                                            as usize,
+                                    )
+                                } else {
+                                    None
+                                };
 
-                            if let Some(dist) = distance {
-                                let new_distance = dist.min(smallest_distance + 1);
-                                if new_distance < 7 {
-                                    to_check[new_distance].insert(neighbor_pos);
-                                    smallest_distance = smallest_distance.min(new_distance);
+                                if let Some(dist) = distance {
+                                    let new_distance = dist.min(smallest_distance + 1);
+                                    if new_distance < 7 {
+                                        to_check[new_distance].insert(neighbor_pos);
+                                        smallest_distance = smallest_distance.min(new_distance);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            smallest_distance += 1;
-        }
+                smallest_distance += 1;
+            }
+        });
     }
 
     #[expect(clippy::too_many_arguments)]

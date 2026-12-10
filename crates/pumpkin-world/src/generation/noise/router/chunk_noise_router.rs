@@ -140,6 +140,27 @@ impl ChunkNoiseFunctionComponent<'_> {
             top_component.sample_volume(component_stack, buffer, volume);
         }
     }
+
+    #[inline]
+    #[must_use]
+    pub fn constant_value_at(
+        component_stack: &[ChunkNoiseFunctionComponent<'_>],
+        mut index: usize,
+    ) -> Option<f32> {
+        loop {
+            match component_stack.get(index)? {
+                ChunkNoiseFunctionComponent::Independent(
+                    IndependentProtoNoiseFunctionComponent::Constant(c),
+                ) => {
+                    return Some(c.min());
+                }
+                ChunkNoiseFunctionComponent::PassThrough(pt) => {
+                    index = pt.input_index();
+                }
+                _ => return None,
+            }
+        }
+    }
 }
 
 pub struct ChunkNoiseDensityFunction<'a> {
@@ -285,6 +306,25 @@ impl ChunkVeinRouter<'_> {
     sample_function!(vein_toggle, vein_toggle_volume);
     sample_function!(vein_ridged, vein_ridged_volume);
     sample_function!(vein_gap, vein_gap_volume);
+
+    /// If `vein_toggle` is backed by a trilinear `Interpolated` wrapper (optionally
+    /// behind `Cache` / `PassThrough`), returns its `(cell_size_xz, cell_size_y)`.
+    #[must_use]
+    pub fn vein_toggle_cell_size(&self) -> Option<(i32, i32)> {
+        let mut idx = self.vein_toggle;
+        loop {
+            match self.component_stack.get(idx)? {
+                ChunkNoiseFunctionComponent::Chunk(
+                    ChunkSpecificNoiseFunctionComponent::Interpolated(interp),
+                ) => return Some(interp.cell_sizes()),
+                ChunkNoiseFunctionComponent::Chunk(ChunkSpecificNoiseFunctionComponent::Cache(
+                    cache,
+                )) => idx = cache.input_index,
+                ChunkNoiseFunctionComponent::PassThrough(pt) => idx = pt.input_index(),
+                _ => return None,
+            }
+        }
+    }
 }
 
 impl<'a> ChunkVeinRouter<'a> {

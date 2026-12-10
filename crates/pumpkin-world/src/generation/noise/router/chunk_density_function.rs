@@ -96,20 +96,34 @@ impl MutableChunkNoiseFunctionComponentImpl for Cache {
         buffer: &mut [f32],
         volume: &DensityVolume,
     ) {
-        if self.volume.as_ref() != Some(volume) || self.buffer.is_none() {
-            self.buffer = None;
-            let mut cached = DensityBuffer::acquire(volume);
-            ChunkNoiseFunctionComponent::sample_volume_from_stack(
-                &mut component_stack[..=self.input_index],
-                &mut cached,
-                volume,
-            );
-            self.volume = Some(*volume);
-            self.buffer = Some(cached);
+        if let (Some(cached_volume), Some(cached_buffer)) = (&self.volume, &self.buffer) {
+            if cached_volume == volume {
+                buffer.copy_from_slice(cached_buffer);
+                return;
+            }
+            if let Some((ox, oy, oz)) = cached_volume.sub_volume_offset(volume) {
+                let mut dst = 0;
+                for z in 0..volume.size_z {
+                    for x in 0..volume.size_x {
+                        let src = cached_volume.index_unchecked(ox + x, oy, oz + z);
+                        buffer[dst..dst + volume.size_y]
+                            .copy_from_slice(&cached_buffer[src..src + volume.size_y]);
+                        dst += volume.size_y;
+                    }
+                }
+                return;
+            }
         }
-        if let Some(cached) = &self.buffer {
-            buffer.copy_from_slice(cached);
-        }
+        self.buffer = None;
+        let mut cached = DensityBuffer::acquire(volume);
+        ChunkNoiseFunctionComponent::sample_volume_from_stack(
+            &mut component_stack[..=self.input_index],
+            &mut cached,
+            volume,
+        );
+        buffer.copy_from_slice(&cached);
+        self.volume = Some(*volume);
+        self.buffer = Some(cached);
     }
 }
 
@@ -141,6 +155,12 @@ impl Interpolated {
             min_value,
             max_value,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn cell_sizes(&self) -> (i32, i32) {
+        (self.cell_size_xz, self.cell_size_y)
     }
 
     const fn is_cell_aligned(&self, volume: &DensityVolume) -> bool {

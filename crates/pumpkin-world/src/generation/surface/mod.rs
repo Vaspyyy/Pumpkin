@@ -1,7 +1,8 @@
 use pumpkin_data::{
-    chunk::Biome,
+    Block, BlockStateId,
+    chunk::{Biome, DoublePerlinNoiseParameters},
     material_rule::{
-        AboveYMaterialCondition, MaterialCondition, NoiseThresholdMaterialCondition,
+        AboveYMaterialCondition, MaterialCondition, MaterialRule, NoiseThresholdMaterialCondition,
         NotMaterialCondition, StoneDepthMaterialCondition, VerticalGradientMaterialCondition,
         WaterMaterialCondition,
     },
@@ -56,17 +57,22 @@ pub struct MaterialRuleContext<'a> {
     pub secondary_noise: &'a DoublePerlinNoiseSampler,
     pub stone_depth_below: i32,
     pub stone_depth_above: i32,
+    /// When `Some(min_y)`, `stone_depth_below` is computed lazily on demand from
+    /// `chunk` rather than scanning every column segment eagerly.
+    pub lazy_ceiling_min: Option<i32>,
     pub terrain_builder: &'a SurfaceTerrainBuilder,
     pub sea_level: i32,
     steep_material_condition: Option<bool>,
-    /// Noise samplers built by [`test_noise_threshold`], keyed by noise parameter id.
-    ///
-    /// For generated constants, `DoublePerlinNoiseParameters::id` uniquely identifies
-    /// the complete parameter set; generated surface rules only reference those constants.
-    ///
-    /// Building one is expensive and only depends on `random_deriver`, so they are
-    /// reused for the lifetime of the context. Surface rules reference very few
-    /// distinct noises, so a linear scan beats hashing here.
+    /// Pre-baked noise samplers shared across all chunks in this dimension.
+    pub prebaked_noise_samplers: &'a [(usize, DoublePerlinNoiseSampler)],
+    /// Pre-baked `VerticalGradient` splitters shared across all chunks in this dimension.
+    pub prebaked_gradient_splitters: &'a [((u64, u64), XoroshiroSplitter)],
+    /// Pre-computed `LegacyRand::from_seed(world_seed).next_i64()` for legacy worlds.
+    pub legacy_root_seed: Option<i64>,
+    /// Per-column cached `NoiseThreshold` values keyed by `(unique_horizontal_pos_value, value)`
+    /// for up to 16 pre-baked samplers (`NoiseThreshold` only depends on `(x, z)`).
+    cached_prebaked_noise_vals: [(i64, f64); 16],
+    /// Fallback samplers for any dynamic noise not present in `prebaked_noise_samplers`.
     noise_threshold_samplers: Vec<(usize, DoublePerlinNoiseSampler)>,
     pub vein_context: Option<&'a mut VeinContext<'a>>,
 }
@@ -77,13 +83,138 @@ pub struct VeinContext<'a> {
     pub vein_ridged: Option<DensityBuffer>,
     pub router: ChunkVeinRouter<'a>,
     pub ore_random_deriver: &'a XoroshiroSplitter,
+    pub has_iron: bool,
+    pub has_copper: bool,
 }
+
+/// Walks a `MaterialRule` tree once at dimension startup to collect every distinct
+/// `NoiseThreshold` sampler and `VerticalGradient` splitter so per-chunk surface
+/// generation performs zero sampler or splitter construction.
+pub fn collect_prebaked_surface_samplers(
+    rule: &MaterialRule,
+    random_deriver: &XoroshiroSplitter,
+    legacy_random_source: bool,
+    world_seed: u64,
+    noise_samplers: &mut Vec<(usize, DoublePerlinNoiseSampler)>,
+    gradient_splitters: &mut Vec<((u64, u64), XoroshiroSplitter)>,
+) {
+    fn visit_cond(
+        cond: &MaterialCondition,
+        random_deriver: &XoroshiroSplitter,
+        legacy_random_source: bool,
+        world_seed: u64,
+        noise_samplers: &mut Vec<(usize, DoublePerlinNoiseSampler)>,
+        gradient_splitters: &mut Vec<((u64, u64), XoroshiroSplitter)>,
+    ) {
+        match cond {
+            MaterialCondition::NoiseThreshold(nt) => {
+                if !noise_samplers.iter().any(|(id, _)| *id == nt.noise.id) {
+                    let sampler = DoublePerlinNoiseBuilder::get_noise_sampler(
+                        random_deriver,
+                        legacy_random_source,
+                        world_seed,
+                        &nt.noise,
+                    );
+                    noise_samplers.push((nt.noise.id, sampler));
+                }
+            }
+            MaterialCondition::VerticalGradient(vg) => {
+                let key = (vg.random_lo, vg.random_hi);
+                if !gradient_splitters.iter().any(|(k, _)| *k == key) {
+                    let splitter = random_deriver
+                        .from_lo_and_hi(vg.random_lo, vg.random_hi)
+                        .next_splitter();
+                    gradient_splitters.push((key, splitter));
+                }
+            }
+            MaterialCondition::Not(not) => visit_cond(
+                not.invert,
+                random_deriver,
+                legacy_random_source,
+                world_seed,
+                noise_samplers,
+                gradient_splitters,
+            ),
+            MaterialCondition::Biome(_)
+            | MaterialCondition::YAbove(_)
+            | MaterialCondition::Water(_)
+            | MaterialCondition::Temperature
+            | MaterialCondition::Steep
+            | MaterialCondition::Hole(_)
+            | MaterialCondition::AbovePreliminarySurface(_)
+            | MaterialCondition::StoneDepth(_) => {}
+        }
+    }
+
+    match rule {
+        MaterialRule::Sequence(seq) => {
+            for child in seq.sequence {
+                collect_prebaked_surface_samplers(
+                    child,
+                    random_deriver,
+                    legacy_random_source,
+                    world_seed,
+                    noise_samplers,
+                    gradient_splitters,
+                );
+            }
+        }
+        MaterialRule::Condition(cond) => {
+            visit_cond(
+                &cond.if_true,
+                random_deriver,
+                legacy_random_source,
+                world_seed,
+                noise_samplers,
+                gradient_splitters,
+            );
+            collect_prebaked_surface_samplers(
+                cond.then_run,
+                random_deriver,
+                legacy_random_source,
+                world_seed,
+                noise_samplers,
+                gradient_splitters,
+            );
+        }
+        MaterialRule::Block(_) | MaterialRule::Badlands(_) | MaterialRule::OreVein(_) => {}
+    }
+}
+
+#[inline]
+pub fn find_prebaked_noise_index(
+    samplers: &[(usize, DoublePerlinNoiseSampler)],
+    noise_id: usize,
+) -> Option<u8> {
+    samplers
+        .iter()
+        .position(|(id, _)| *id == noise_id)
+        .and_then(|i| u8::try_from(i).ok())
+}
+
+#[inline]
+pub fn find_prebaked_gradient_index(
+    splitters: &[((u64, u64), XoroshiroSplitter)],
+    lo: u64,
+    hi: u64,
+) -> Option<u8> {
+    splitters
+        .iter()
+        .position(|(k, _)| *k == (lo, hi))
+        .and_then(|i| u8::try_from(i).ok())
+}
+
+#[allow(dead_code)]
+const _: fn(&DoublePerlinNoiseParameters) -> usize = |p| p.id;
 
 impl VeinContext<'_> {
     pub fn get_density(&mut self, is_iron: bool, x: i32, y: i32, z: i32) -> f32 {
         let Some(index) = self.volume.index_of_block(x, y, z) else {
             return -1.0;
         };
+        if (is_iron && !self.has_iron) || (!is_iron && !self.has_copper) {
+            return -1.0;
+        }
         let toggle = self.vein_toggle[index];
         let input = if is_iron {
             if !(-60..-8).contains(&y) {
@@ -168,11 +299,97 @@ impl<'a> MaterialRuleContext<'a> {
             secondary_noise,
             stone_depth_below: 0,
             stone_depth_above: 0,
+            lazy_ceiling_min: None,
             sea_level,
             steep_material_condition: None,
+            prebaked_noise_samplers: &[],
+            prebaked_gradient_splitters: &[],
+            legacy_root_seed: None,
+            cached_prebaked_noise_vals: [(HORIZONTAL_POS - 1, 0.0); 16],
             noise_threshold_samplers: Vec::new(),
             vein_context: None,
         }
+    }
+
+    pub const fn with_prebaked(
+        mut self,
+        prebaked_noise_samplers: &'a [(usize, DoublePerlinNoiseSampler)],
+        prebaked_gradient_splitters: &'a [((u64, u64), XoroshiroSplitter)],
+        legacy_root_seed: i64,
+    ) -> Self {
+        self.prebaked_noise_samplers = prebaked_noise_samplers;
+        self.prebaked_gradient_splitters = prebaked_gradient_splitters;
+        self.legacy_root_seed = Some(legacy_root_seed);
+        self
+    }
+
+    #[inline]
+    pub fn sample_prebaked_noise(&mut self, sampler_idx: usize) -> f64 {
+        let hpos = self.unique_horizontal_pos_value;
+        if sampler_idx < self.cached_prebaked_noise_vals.len() {
+            let entry = &mut self.cached_prebaked_noise_vals[sampler_idx];
+            if entry.0 == hpos {
+                return entry.1;
+            }
+            let val = f64::from(self.prebaked_noise_samplers[sampler_idx].1.sample(
+                self.block_pos_x as f64,
+                0.0,
+                self.block_pos_z as f64,
+            ));
+            *entry = (hpos, val);
+            return val;
+        }
+        f64::from(self.prebaked_noise_samplers[sampler_idx].1.sample(
+            self.block_pos_x as f64,
+            0.0,
+            self.block_pos_z as f64,
+        ))
+    }
+
+    #[inline]
+    pub fn get_stone_depth_below(&mut self, chunk: &ProtoChunk) -> i32 {
+        let Some(mut ceiling_min) = self.lazy_ceiling_min else {
+            return self.stone_depth_below;
+        };
+        let y = self.block_pos_y;
+        if ceiling_min >= y {
+            let min_y_i8 = chunk.bottom_y();
+            let min_y = i32::from(min_y_i8);
+            let local_x = self.block_pos_x & 15;
+            let local_z = self.block_pos_z & 15;
+            ceiling_min = i32::from(min_y_i8 << 4);
+            for search_y in ((min_y - 1)..y).rev() {
+                if search_y < min_y {
+                    ceiling_min = search_y + 1;
+                    break;
+                }
+                let state_id = chunk.get_block_state_raw(local_x, search_y - min_y, local_z);
+                if state_id == BlockStateId::AIR {
+                    ceiling_min = search_y + 1;
+                    break;
+                }
+                let block_id = state_id.to_block_id();
+                if block_id == Block::AIR.id
+                    || block_id == Block::WATER.id
+                    || block_id == Block::LAVA.id
+                {
+                    ceiling_min = search_y + 1;
+                    break;
+                }
+            }
+            self.lazy_ceiling_min = Some(ceiling_min);
+        }
+        y - ceiling_min + 1
+    }
+
+    #[inline]
+    pub fn get_steep(&mut self, chunk: &ProtoChunk) -> bool {
+        if let Some(steep) = self.steep_material_condition {
+            return steep;
+        }
+        let steep = steep_material_condition(chunk, self.block_pos_x, self.block_pos_z);
+        self.steep_material_condition = Some(steep);
+        steep
     }
 
     pub fn try_apply_ore_vein(
@@ -221,8 +438,10 @@ impl<'a> MaterialRuleContext<'a> {
         ));
         let rand_val = if self.legacy_random_source {
             use pumpkin_util::random::{RandomImpl, hash_block_pos, legacy_rand::LegacyRand};
-            let mut root = LegacyRand::from_seed(self.world_seed);
-            let factory_seed = root.next_i64() as u64;
+            let factory_seed = self.legacy_root_seed.unwrap_or_else(|| {
+                let mut root = LegacyRand::from_seed(self.world_seed);
+                root.next_i64()
+            }) as u64;
             let pos_seed = hash_block_pos(self.block_pos_x, 0, self.block_pos_z) as u64;
             let mut rand = LegacyRand::from_seed(pos_seed ^ factory_seed);
             rand.next_f64()
@@ -238,6 +457,7 @@ impl<'a> MaterialRuleContext<'a> {
         self.unique_horizontal_pos_value += 1;
         self.block_pos_x = x;
         self.block_pos_z = z;
+        self.steep_material_condition = None;
         self.run_depth = self.sample_run_depth();
     }
 
@@ -327,9 +547,7 @@ pub fn test_condition(
             );
             temperature < 0.15f32
         }
-        MaterialCondition::Steep => context.steep_material_condition.unwrap_or_else(|| {
-            steep_material_condition(chunk, context.block_pos_x, context.block_pos_z)
-        }),
+        MaterialCondition::Steep => context.get_steep(chunk),
         MaterialCondition::Not(not) => {
             test_not_material(not, chunk, context, surface_height_estimate_sampler)
         }
@@ -337,7 +555,7 @@ pub fn test_condition(
         MaterialCondition::AbovePreliminarySurface(_above) => {
             SurfaceMaterialCondition::test(context, surface_height_estimate_sampler)
         }
-        MaterialCondition::StoneDepth(stone_depth) => test_stone_depth(stone_depth, context),
+        MaterialCondition::StoneDepth(stone_depth) => test_stone_depth(stone_depth, chunk, context),
     }
 }
 
@@ -477,6 +695,14 @@ pub fn test_noise_threshold(
     condition: &NoiseThresholdMaterialCondition,
     context: &mut MaterialRuleContext,
 ) -> bool {
+    if let Some(idx) = context
+        .prebaked_noise_samplers
+        .iter()
+        .position(|(id, _)| *id == condition.noise.id)
+    {
+        let value = context.sample_prebaked_noise(idx);
+        return value >= condition.min_threshold && value <= condition.max_threshold;
+    }
     let cached = context
         .noise_threshold_samplers
         .iter()
@@ -503,10 +729,11 @@ pub fn test_noise_threshold(
 
 pub fn test_stone_depth(
     condition: &StoneDepthMaterialCondition,
+    chunk: &ProtoChunk,
     context: &mut MaterialRuleContext,
 ) -> bool {
     let stone_depth = match &condition.surface_type {
-        VerticalSurfaceType::Ceiling => context.stone_depth_below,
+        VerticalSurfaceType::Ceiling => context.get_stone_depth_below(chunk),
         VerticalSurfaceType::Floor => context.stone_depth_above,
     };
     let depth = if condition.add_surface_depth {
@@ -539,7 +766,54 @@ pub const fn test_water_material(
                 + context.run_depth * condition.surface_depth_multiplier
 }
 
-// random_deriver: ThreadLocal<RefCell<LruCache<usize, RandomDeriver>>>,
+#[inline]
+pub fn test_vertical_gradient_resolved(
+    true_at: i32,
+    false_at: i32,
+    splitter_idx: Option<u8>,
+    random_lo: u64,
+    random_hi: u64,
+    context: &MaterialRuleContext,
+) -> bool {
+    let block_y = context.block_pos_y;
+    if block_y <= true_at {
+        return true;
+    }
+    if block_y >= false_at {
+        return false;
+    }
+    let mapped = pumpkin_util::math::map(block_y as f32, true_at as f32, false_at as f32, 1.0, 0.0);
+    if context.legacy_random_source {
+        use pumpkin_util::random::{RandomImpl, hash_block_pos, legacy_rand::LegacyRand};
+        let name_hash = match random_lo {
+            13544455532117611141 => 2042456806i32, // minecraft:bedrock_floor
+            10285458612719284684 => 343340730i32,  // minecraft:bedrock_roof
+            10411719568726253007 => -112689504i32, // minecraft:deepslate
+            _ => 0i32,
+        };
+        let root_seed = context.legacy_root_seed.unwrap_or_else(|| {
+            let mut root = LegacyRand::from_seed(context.world_seed);
+            root.next_i64()
+        });
+        let mut derived = LegacyRand::from_seed((name_hash as i64 ^ root_seed) as u64);
+        let derived_seed = derived.next_i64() as u64;
+        let pos_seed = hash_block_pos(context.block_pos_x, block_y, context.block_pos_z) as u64;
+        let mut block_rand = LegacyRand::from_seed(pos_seed ^ derived_seed);
+        block_rand.next_f32() < mapped
+    } else if let Some(idx) = splitter_idx
+        && let Some((_, splitter)) = context.prebaked_gradient_splitters.get(usize::from(idx))
+    {
+        let mut random = splitter.split_pos(context.block_pos_x, block_y, context.block_pos_z);
+        random.next_f32() < mapped
+    } else {
+        let splitter = context
+            .random_deriver
+            .from_lo_and_hi(random_lo, random_hi)
+            .next_splitter();
+        let mut random = splitter.split_pos(context.block_pos_x, block_y, context.block_pos_z);
+        random.next_f32() < mapped
+    }
+}
 
 pub fn test_vertical_gradient(
     condition: &VerticalGradientMaterialCondition,
@@ -551,36 +825,17 @@ pub fn test_vertical_gradient(
     let false_at = condition
         .false_at_and_above
         .get_y(context.min_y as i16, context.height);
-
-    let block_y = context.block_pos_y;
-    if block_y <= true_at {
-        return true;
-    }
-    if block_y >= false_at {
-        return false;
-    }
-    let mapped = pumpkin_util::math::map(block_y as f32, true_at as f32, false_at as f32, 1.0, 0.0);
-    if context.legacy_random_source {
-        use pumpkin_util::random::{RandomImpl, hash_block_pos, legacy_rand::LegacyRand};
-        let name_hash = match condition.random_lo {
-            13544455532117611141 => 2042456806i32, // minecraft:bedrock_floor
-            10285458612719284684 => 343340730i32,  // minecraft:bedrock_roof
-            10411719568726253007 => -112689504i32, // minecraft:deepslate
-            _ => 0i32,
-        };
-        let mut root = LegacyRand::from_seed(context.world_seed);
-        let root_seed = root.next_i64();
-        let mut derived = LegacyRand::from_seed((name_hash as i64 ^ root_seed) as u64);
-        let derived_seed = derived.next_i64() as u64;
-        let pos_seed = hash_block_pos(context.block_pos_x, block_y, context.block_pos_z) as u64;
-        let mut block_rand = LegacyRand::from_seed(pos_seed ^ derived_seed);
-        block_rand.next_f32() < mapped
-    } else {
-        let splitter = context
-            .random_deriver
-            .from_lo_and_hi(condition.random_lo, condition.random_hi)
-            .next_splitter();
-        let mut random = splitter.split_pos(context.block_pos_x, block_y, context.block_pos_z);
-        random.next_f32() < mapped
-    }
+    let splitter_idx = find_prebaked_gradient_index(
+        context.prebaked_gradient_splitters,
+        condition.random_lo,
+        condition.random_hi,
+    );
+    test_vertical_gradient_resolved(
+        true_at,
+        false_at,
+        splitter_idx,
+        condition.random_lo,
+        condition.random_hi,
+        context,
+    )
 }

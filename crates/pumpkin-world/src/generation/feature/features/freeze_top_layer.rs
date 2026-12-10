@@ -84,6 +84,9 @@ impl FreezeTopLayerFeature {
 // must fully cover the top face (per-shape checks miss multipart blocks
 // whose boxes only cover it together).
 fn is_top_face_full(state: &BlockState) -> bool {
+    if state.is_full_cube() {
+        return true;
+    }
     let mut boxes = Vec::new();
     let mut xs = vec![0.0, 1.0];
     let mut zs = vec![0.0, 1.0];

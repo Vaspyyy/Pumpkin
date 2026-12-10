@@ -163,6 +163,8 @@ pub struct VanillaGenerator {
     pub enabled_structure_sets: FxHashSet<usize>,
     pub uniform_carvers: Option<&'static [&'static pumpkin_data::carver::CarverConfig]>,
     pub possible_biomes: FxHashSet<u16>,
+    pub surface_height_cache:
+        crate::generation::noise::router::surface_height_sampler::SharedSurfaceHeightCache,
 }
 
 impl VanillaGenerator {
@@ -256,7 +258,7 @@ impl VanillaGenerator {
         let base = settings_name
             .and_then(BaseNoiseRouters::from_name)
             .unwrap_or_else(|| BaseNoiseRouters::from_dimension(&dimension));
-        let terrain_cache = TerrainCache::from_random(&random_config);
+        let terrain_cache = TerrainCache::from_random_and_rule(&random_config, surface_rule);
 
         let default_block = settings.default_block;
         let base_router = ProtoNoiseRouters::generate(base, &random_config);
@@ -334,6 +336,8 @@ impl VanillaGenerator {
             enabled_structure_sets,
             uniform_carvers,
             possible_biomes,
+            surface_height_cache:
+                crate::generation::noise::router::surface_height_sampler::SharedSurfaceHeightCache::new(),
         }
     }
 }

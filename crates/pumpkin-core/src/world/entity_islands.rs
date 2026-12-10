@@ -1,5 +1,8 @@
 //! Splits a tick's entities into islands that touch disjoint state. Each island ticks in list
 //! order on its own thread, which gives the same result as ticking the whole list in order.
+// `World::tick` now uses the static 4-wave `region_scheduler`; keep `entity_islands`
+// intact for its unit tests and debug reach assertions.
+#![allow(dead_code)]
 
 use std::collections::VecDeque;
 
@@ -325,8 +328,10 @@ impl EntityReach {
     #[must_use]
     pub fn of(entity: &dyn EntityBase, config: &EntityIslandsConfig) -> Self {
         if let Some(reach) = entity.audited_reach() {
+            pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::IslandsAuditedEntities);
             return Self::Audited(reach);
         }
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::IslandsConservativeEntities);
         let base = entity.get_entity();
         let minecart = entity.cast_any().downcast_ref::<AbstractMinecart>();
         // A cart clamps its own track and horizontal speed, so pushes before its turn can't

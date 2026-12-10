@@ -6,6 +6,9 @@
 #[cfg(target_os = "wasi")]
 compile_error!("Compiling for WASI targets is not supported!");
 
+#[global_allocator]
+static GLOBAL_ALLOC: pumpkin_profiler::TrackingAllocator = pumpkin_profiler::TrackingAllocator;
+
 use std::{
     backtrace::{Backtrace, BacktraceStatus},
     io,
@@ -80,8 +83,10 @@ fn initialize_runtime() {
     // wasmtime-wasi-http/rtc already force) before any client can be constructed.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // Initialize global Rayon thread pool with named worker threads
+    // Initialize global Rayon thread pool bounded to physical-core scale to prevent oversubscription
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads((cpus / 2).clamp(2, 8))
         .thread_name(|i| format!("Rayon-Worker-{i}"))
         .build_global();
 

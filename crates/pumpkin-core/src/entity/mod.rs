@@ -79,6 +79,7 @@ use uuid::Uuid;
 pub mod ageable;
 pub mod ai;
 pub mod area_effect_cloud;
+pub mod atomic;
 pub mod attributes;
 pub mod boss;
 pub mod breath;
@@ -486,6 +487,9 @@ pub trait EntityBase: Send + Sync + std::any::Any {
             return player.get_team();
         }
         let world = self.get_entity().world.load();
+        if !world.scoreboard_has_teams.load(Relaxed) {
+            return None;
+        }
         let scoreboard = world
             .scoreboard
             .lock()
@@ -506,6 +510,9 @@ pub trait EntityBase: Send + Sync + std::any::Any {
             return player.get_team_name();
         }
         let world = self.get_entity().world.load();
+        if !world.scoreboard_has_teams.load(Relaxed) {
+            return None;
+        }
         let scoreboard = world
             .scoreboard
             .lock()
@@ -654,6 +661,11 @@ pub trait EntityBase: Send + Sync + std::any::Any {
     }
 
     fn is_collidable(&self, _entity: Option<&dyn EntityBase>) -> bool {
+        false
+    }
+
+    /// Static fast-path indicator of whether this entity type can ever return `true` from `is_collidable`.
+    fn is_potentially_collidable(&self) -> bool {
         false
     }
 
@@ -1603,17 +1615,17 @@ pub struct Entity {
     /// Uses `ArcSwap` to allow atomic updates when changing dimensions.
     pub world: ArcSwap<World>,
     /// The entity's current position in the world
-    pub pos: AtomicCell<Vector3<f64>>,
+    pub pos: atomic::AtomicVec3,
     /// The last known position of the entity.
-    pub last_pos: AtomicCell<Vector3<f64>>,
+    pub last_pos: atomic::AtomicVec3,
     /// The last movement vector
-    pub movement: AtomicCell<Vector3<f64>>,
+    pub movement: atomic::AtomicVec3,
     /// The entity's position rounded to the nearest block coordinates
-    pub block_pos: AtomicCell<BlockPos>,
+    pub block_pos: atomic::AtomicBlockPos,
     /// The block supporting the entity
-    pub supporting_block_pos: AtomicCell<Option<BlockPos>>,
+    pub supporting_block_pos: atomic::AtomicOptBlockPos,
     /// The chunk coordinates of the entity's current position
-    pub chunk_pos: AtomicCell<Vector2<i32>>,
+    pub chunk_pos: atomic::AtomicVec2i,
     /// Indicates whether the entity is sneaking
     pub sneaking: AtomicBool,
     /// Indicates whether the entity is sprinting
@@ -1629,7 +1641,7 @@ pub struct Entity {
     /// Indicates whether the entity is flying due to a fall
     pub fall_flying: AtomicBool,
     /// The entity's current velocity vector, aka knockback
-    pub velocity: AtomicCell<Vector3<f64>>,
+    pub velocity: atomic::AtomicVec3,
     /// Tracks a horizontal collision
     pub horizontal_collision: AtomicBool,
     pub vertical_collision: AtomicBool,
@@ -1656,9 +1668,9 @@ pub struct Entity {
     /// The bounding box of an entity (hitbox)
     pub bounding_box: EntityBoundingBox,
     ///The size (width and height) of the bounding box
-    pub entity_dimension: AtomicCell<EntityDimensions>,
+    pub entity_dimension: atomic::AtomicDimensions,
     /// Vanilla `getDefaultDimensions` when it differs from the type size (baby, slime, ...)
-    default_dimensions: AtomicCell<Option<EntityDimensions>>,
+    default_dimensions: atomic::AtomicOptDimensions,
     /// Vanilla `LivingEntity.getScale` (`Attributes.SCALE`). 1.0 for non-living.
     pub scale: AtomicCell<f32>,
     /// Whether this entity is invulnerable to all damage
@@ -1705,7 +1717,7 @@ pub struct Entity {
     pub tick_count: AtomicI32,
 
     pub current_biome: ArcSwap<&'static Biome>,
-    pub last_biome_update_pos: AtomicCell<BlockPos>,
+    pub last_biome_update_pos: atomic::AtomicBlockPos,
 
     pub portal_cooldown: AtomicU32,
 
@@ -1735,7 +1747,7 @@ pub struct Entity {
     pub first_tick: AtomicBool,
     pub synched_data: synched_entity_data::SynchedEntityData,
     /// Multiplies movement for one tick before being reset
-    pub movement_multiplier: AtomicCell<Vector3<f64>>,
+    pub movement_multiplier: atomic::AtomicVec3,
     /// Vanilla `needsSync`: tracker resyncs position and velocity of entities
     pub velocity_dirty: AtomicBool,
     /// Vanilla `requiresPrecisePosition`: forces absolute position syncs instead of delta move packets.
@@ -1744,7 +1756,7 @@ pub struct Entity {
     pub sync_velocity: AtomicBool,
     /// Unsent entity pushes on a player. Bedrock clients don't predict them, so they stay
     /// pending at full size until `SetActorMotion` can layer them on the last client delta.
-    pub push_impulse: AtomicCell<Vector3<f64>>,
+    pub push_impulse: atomic::AtomicVec3,
     /// Set when an Entity is to be removed but could still be referenced
     pub removed: AtomicBool,
     /// The last sent yaw value (encoded as u8) for change detection
@@ -1752,19 +1764,19 @@ pub struct Entity {
     /// The last sent pitch value (encoded as u8) for change detection
     pub last_sent_pitch: AtomicU8,
     /// Delta base of the move packets. Vanilla `ServerEntity.positionCodec`.
-    pub last_sent_pos: AtomicCell<Vector3<f64>>,
+    pub last_sent_pos: atomic::AtomicVec3,
     /// Cache for the last sent head yaw byte
     pub last_sent_head_yaw: AtomicU8,
     /// Velocity last put on the wire. Vanilla `ServerEntity.lastSentMovement`.
-    pub last_sent_velocity: AtomicCell<Vector3<f64>>,
+    pub last_sent_velocity: atomic::AtomicVec3,
     /// Persistent custom data container for plugins
     pub custom_data: std::sync::Mutex<NbtCompound>,
 }
 
 /// Entity bounds that keep the world's spatial queries current when written.
 pub struct EntityBoundingBox {
-    value: AtomicCell<BoundingBox>,
-    index: std::sync::RwLock<std::sync::Weak<crate::world::EntityIndex>>,
+    value: atomic::AtomicBoundingBox,
+    index: ArcSwap<crate::world::EntityIndex>,
     is_player: bool,
     entity_id: i32,
 }
@@ -1772,8 +1784,8 @@ pub struct EntityBoundingBox {
 impl EntityBoundingBox {
     fn new(world: &World, entity_id: i32, entity_type: &EntityType, bounds: BoundingBox) -> Self {
         Self {
-            value: AtomicCell::new(bounds),
-            index: std::sync::RwLock::new(Arc::downgrade(&world.entity_index)),
+            value: atomic::AtomicBoundingBox::new(bounds),
+            index: ArcSwap::new(Arc::clone(&world.entity_index)),
             is_player: entity_type == &EntityType::PLAYER,
             entity_id,
         }
@@ -1787,33 +1799,75 @@ impl EntityBoundingBox {
 
     /// Publishes bounds and their spatial index membership together.
     pub fn store(&self, bounds: BoundingBox) {
-        let index = self
-            .index
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = index.upgrade() {
-            if self.is_player {
-                index.set_player_bounds(self.entity_id, &self.value, bounds);
-            } else {
-                index.set_bounds(self.entity_id, &self.value, bounds);
-            }
+        let index = self.index.load();
+        if self.is_player {
+            index.set_player_bounds(self.entity_id, &self.value, bounds);
         } else {
-            self.value.store(bounds);
+            index.set_bounds(self.entity_id, &self.value, bounds);
         }
     }
 
     fn set_index(&self, index: &Arc<crate::world::EntityIndex>) {
-        let mut owner = self
-            .index
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *owner = Arc::downgrade(index);
+        self.index.store(Arc::clone(index));
         if self.is_player {
             index.set_player_bounds(self.entity_id, &self.value, self.value.load());
         } else {
             index.set_bounds(self.entity_id, &self.value, self.value.load());
         }
     }
+}
+
+thread_local! {
+    static SCRATCH_COLLISION_BOXES: std::cell::RefCell<Vec<BoundingBox>> =
+        std::cell::RefCell::new(Vec::with_capacity(16));
+    static SCRATCH_COLLISION_POSITIONS: std::cell::RefCell<Vec<(usize, BlockPos)>> =
+        std::cell::RefCell::new(Vec::with_capacity(16));
+}
+
+#[inline]
+fn take_collision_boxes() -> Vec<BoundingBox> {
+    SCRATCH_COLLISION_BOXES
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+#[inline]
+fn return_collision_boxes(mut buf: Vec<BoundingBox>) {
+    buf.clear();
+    let _ = SCRATCH_COLLISION_BOXES.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && buf.capacity() > slot.capacity()
+        {
+            *slot = buf;
+        }
+    });
+}
+
+#[inline]
+fn take_collision_positions() -> Vec<(usize, BlockPos)> {
+    SCRATCH_COLLISION_POSITIONS
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+#[inline]
+fn return_collision_positions(mut buf: Vec<(usize, BlockPos)>) {
+    buf.clear();
+    let _ = SCRATCH_COLLISION_POSITIONS.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && buf.capacity() > slot.capacity()
+        {
+            *slot = buf;
+        }
+    });
 }
 
 /// Result of `Entity::collide`.
@@ -1941,12 +1995,14 @@ impl Entity {
             lava_height: AtomicCell::new(0.0),
             horizontal_collision: AtomicBool::new(false),
             vertical_collision: AtomicBool::new(false),
-            pos: AtomicCell::new(position),
-            last_pos: AtomicCell::new(position),
-            movement: AtomicCell::new(Vector3::default()),
-            block_pos: AtomicCell::new(BlockPos(Vector3::new(floor_x, floor_y, floor_z))),
-            supporting_block_pos: AtomicCell::new(None),
-            chunk_pos: AtomicCell::new(Vector2::new(
+            pos: atomic::AtomicVec3::new(position),
+            last_pos: atomic::AtomicVec3::new(position),
+            movement: atomic::AtomicVec3::new(Vector3::default()),
+            block_pos: atomic::AtomicBlockPos::new(BlockPos(Vector3::new(
+                floor_x, floor_y, floor_z,
+            ))),
+            supporting_block_pos: atomic::AtomicOptBlockPos::new(None),
+            chunk_pos: atomic::AtomicVec2i::new(Vector2::new(
                 get_section_cord(floor_x),
                 get_section_cord(floor_z),
             )),
@@ -1963,11 +2019,11 @@ impl Entity {
             head_yaw: AtomicCell::new(0.0),
             body_yaw: AtomicCell::new(0.0),
             pitch: AtomicCell::new(0.0),
-            velocity: AtomicCell::new(Vector3::new(0.0, 0.0, 0.0)),
+            velocity: atomic::AtomicVec3::new(Vector3::new(0.0, 0.0, 0.0)),
             pose: AtomicCell::new(EntityPose::Standing),
             bounding_box,
-            entity_dimension: AtomicCell::new(bounding_box_size),
-            default_dimensions: AtomicCell::new(None),
+            entity_dimension: atomic::AtomicDimensions::new(bounding_box_size),
+            default_dimensions: atomic::AtomicOptDimensions::new(None),
             scale: AtomicCell::new(1.0),
             invulnerable: AtomicBool::new(false),
             damage_immunities: std::sync::Mutex::new(Vec::new()),
@@ -2000,7 +2056,9 @@ impl Entity {
             age: AtomicI32::new(0),
             tick_count: AtomicI32::new(0),
             current_biome: ArcSwap::new(Arc::new(current_biome)),
-            last_biome_update_pos: AtomicCell::new(BlockPos::new(floor_x, floor_y, floor_z)),
+            last_biome_update_pos: atomic::AtomicBlockPos::new(BlockPos::new(
+                floor_x, floor_y, floor_z,
+            )),
             portal_cooldown: AtomicU32::new(0),
             portal_manager: std::sync::Mutex::new(None),
             custom_name: ArcSwap::new(Arc::new(None)),
@@ -2013,17 +2071,17 @@ impl Entity {
             no_physics: AtomicBool::new(false),
             first_tick: AtomicBool::new(true),
             synched_data: synched_entity_data::SynchedEntityData::new(),
-            movement_multiplier: AtomicCell::new(Vector3::default()),
+            movement_multiplier: atomic::AtomicVec3::new(Vector3::default()),
             velocity_dirty: AtomicBool::new(true),
             requires_precise_position: AtomicBool::new(false),
             sync_velocity: AtomicBool::new(false),
-            push_impulse: AtomicCell::new(Vector3::default()),
+            push_impulse: atomic::AtomicVec3::new(Vector3::default()),
             removed: AtomicBool::new(false),
             last_sent_yaw: AtomicU8::new(0),
             last_sent_pitch: AtomicU8::new(0),
             last_sent_head_yaw: AtomicU8::new(0),
-            last_sent_pos: AtomicCell::new(position),
-            last_sent_velocity: AtomicCell::new(Vector3::default()),
+            last_sent_pos: atomic::AtomicVec3::new(position),
+            last_sent_velocity: atomic::AtomicVec3::new(Vector3::default()),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
         }
     }
@@ -2402,6 +2460,7 @@ impl Entity {
     ///
     /// This function calculates the new position, block position, and chunk position based on the provided coordinates. If any of these values change, the corresponding fields are updated.
     pub fn set_pos(&self, new_position: Vector3<f64>) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::EntitySetPos);
         let pos = self.pos.load();
         if pos != new_position {
             self.pos.store(new_position);
@@ -2503,6 +2562,7 @@ impl Entity {
         movement: Vector3<f64>,
         caller: &dyn EntityBase,
     ) -> Vector3<f64> {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::EntityAdjustCollisions);
         let was_on_ground = self.on_ground.load(Ordering::SeqCst);
         let bounding_box = self.bounding_box.load();
         let max_up_step = Self::max_up_step(caller);
@@ -2534,7 +2594,10 @@ impl Entity {
         if !on_ground_after_collision {
             step_up_box = step_up_box.expand_towards(0.0, f64::from(-1.0E-5f32), 0.0);
         }
-        let (mut colliders, _) = self.world.load().get_block_collisions(step_up_box, caller);
+        let world = self.world.load();
+        let mut colliders = take_collision_boxes();
+        let mut block_positions = take_collision_positions();
+        world.collect_block_collisions(step_up_box, caller, &mut colliders, &mut block_positions);
         colliders.extend(entity_colliders.iter().copied());
 
         for step_height in Self::candidate_step_up_heights(
@@ -2562,10 +2625,14 @@ impl Entity {
                     .then(|| {
                         let area = Self::support_test_area(&bounding_box.shift(stepped))
                             .expand_towards(-stepped.x, 0.0, -stepped.z);
-                        let (collisions, block_positions) =
-                            self.world.load().get_block_collisions(area, caller);
+                        world.collect_block_collisions(
+                            area,
+                            caller,
+                            &mut colliders,
+                            &mut block_positions,
+                        );
                         Self::supporting_block_after(
-                            &collisions,
+                            &colliders,
                             &block_positions,
                             &bounding_box,
                             stepped,
@@ -2578,9 +2645,13 @@ impl Entity {
                     movement.x != stepped.x || movement.z != stepped.z,
                     Ordering::SeqCst,
                 );
+                return_collision_boxes(colliders);
+                return_collision_positions(block_positions);
                 return stepped;
             }
         }
+        return_collision_boxes(colliders);
+        return_collision_positions(block_positions);
 
         movement_step
     }
@@ -2707,8 +2778,13 @@ impl Entity {
         test_area: &BoundingBox,
         caller: &dyn EntityBase,
     ) -> Vec<BoundingBox> {
+        let world = self.world.load();
+        if world.collidable_entity_count.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::EntityGetEntityCollisions);
         let mut collisions = Vec::new();
-        for entity in self.world.load().get_all_at_box(test_area) {
+        for entity in world.get_all_at_box(test_area) {
             let other = entity.get_entity();
             if other.entity_id != self.entity_id
                 && !entity.is_spectator()
@@ -2741,14 +2817,20 @@ impl Entity {
     ) -> Collision {
         let bounding_box = self.bounding_box.load();
 
-        let (mut collisions, block_positions) = self
-            .world
-            .load()
-            .get_block_collisions(bounding_box.stretch(movement), caller);
+        let mut collisions = take_collision_boxes();
+        let mut block_positions = take_collision_positions();
+        self.world.load().collect_block_collisions(
+            bounding_box.stretch(movement),
+            caller,
+            &mut collisions,
+            &mut block_positions,
+        );
 
         collisions.extend(entity_colliders.iter().copied());
 
         if collisions.is_empty() {
+            return_collision_boxes(collisions);
+            return_collision_positions(block_positions);
             return Collision::free(movement);
         }
 
@@ -2787,6 +2869,9 @@ impl Entity {
         } else {
             None
         };
+
+        return_collision_boxes(collisions);
+        return_collision_positions(block_positions);
 
         Collision {
             movement: adjusted_movement,
@@ -3036,6 +3121,7 @@ impl Entity {
     // TODO: vanilla `applyEffectsFromBlocks` checks the blocks along every move of the tick,
     // not only the final box.
     pub fn tick_block_collisions(&self, caller: &dyn EntityBase) -> bool {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::EntityTickBlockCollisions);
         if !self.is_affected_by_blocks() {
             return false;
         }
@@ -3158,6 +3244,7 @@ impl Entity {
     /// Vanilla `Entity.updateFluidInteraction`: fluid flags and current push only, without the
     /// fluid's `entityInside` effects. Returns the fluids the entity is in.
     fn update_fluid_interaction(&self, caller: &dyn EntityBase) -> Vec<&'static Fluid> {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::EntityUpdateFluid);
         let is_pushed = caller.is_pushed_by_fluids();
         let mut fluids = BTreeMap::new();
 
@@ -3439,6 +3526,7 @@ impl Entity {
 
     // Does not send movement. That must be done separately
     pub fn move_entity(&self, caller: &dyn EntityBase, mut motion: Vector3<f64>) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::EntityMove);
         if caller.get_player().is_some() {
             return;
         }

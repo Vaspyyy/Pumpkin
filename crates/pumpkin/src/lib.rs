@@ -55,6 +55,10 @@ pub struct DedicatedServerOptions {
     pub convert_world: Option<String>,
     #[arg(long = "init-settings", alias = "initSettings")]
     pub init_settings: bool,
+    #[arg(long = "profile-on-start")]
+    pub profile_on_start: bool,
+    #[arg(long = "profile-http")]
+    pub profile_http: Option<String>,
 }
 
 fn parse_dedicated_args(
@@ -68,13 +72,13 @@ fn parse_dedicated_args(
             .split_once('=')
             .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
         match flag {
-            "--convert-world" => {
+            "--convert-world" | "--profile-http" => {
                 known.push(arg);
                 if !inline_value {
                     known.extend(args.next_if(|value| !value.starts_with('-')));
                 }
             }
-            "--init-settings" | "--initSettings" => known.push(arg),
+            "--init-settings" | "--initSettings" | "--profile-on-start" => known.push(arg),
             _ => warn_unknown(&arg),
         }
     }

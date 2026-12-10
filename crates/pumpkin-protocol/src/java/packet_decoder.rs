@@ -1,12 +1,9 @@
-use std::io::Read;
-
-use aes::cipher::KeyIvInit;
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{
     Aes128Cfb8Dec, CompressionThreshold, MAX_PACKET_DATA_SIZE, MAX_PACKET_SIZE, PacketDecodeError,
-    RawPacket, ReadingError, StreamDecryptor, VarInt,
+    RawPacket, ReadingError, StreamDecryptor, VarInt, deflate::ZlibDecompressor,
 };
 
 // decrypt -> decompress -> raw
@@ -52,8 +49,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for DecryptionReader<R> {
 pub struct TCPNetworkDecoder<R: AsyncRead + Unpin> {
     reader: Option<DecryptionReader<R>>,
     compression: Option<CompressionThreshold>,
+    decompressor: Option<ZlibDecompressor>,
     payload_scratch: BytesMut,
     compressed_scratch: Vec<u8>,
+    decompress_scratch: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin> TCPNetworkDecoder<R> {
@@ -61,8 +60,10 @@ impl<R: AsyncRead + Unpin> TCPNetworkDecoder<R> {
         Self {
             reader: Some(DecryptionReader::None(reader)),
             compression: None,
+            decompressor: None,
             payload_scratch: BytesMut::new(),
             compressed_scratch: Vec::new(),
+            decompress_scratch: Vec::new(),
         }
     }
 
@@ -81,8 +82,7 @@ impl<R: AsyncRead + Unpin> TCPNetworkDecoder<R> {
                 "Encryption already enabled".into(),
             ));
         }
-        let cipher = Aes128Cfb8Dec::new_from_slices(key, key)
-            .map_err(|_| PacketDecodeError::Message("Invalid key".into()))?;
+        let cipher = Aes128Cfb8Dec::new(key, key);
 
         if let Some(reader) = self.reader.take() {
             self.reader = Some(reader.upgrade(cipher));
@@ -129,41 +129,42 @@ impl<R: AsyncRead + Unpin> TCPNetworkDecoder<R> {
                     .await
                     .map_err(|err| PacketDecodeError::FailedDecompression(err.to_string()))?;
 
-                self.payload_scratch.clear();
-                self.payload_scratch.reserve(decompressed_length);
-                let mut decoder = flate2::read::ZlibDecoder::new(&self.compressed_scratch[..])
-                    .take(decompressed_length as u64 + 1);
+                {
+                    pumpkin_profiler::profile_scope!(
+                        pumpkin_profiler::SpanId::NetInboundDecompress
+                    );
+                    let decompressor = self.decompressor.get_or_insert_with(ZlibDecompressor::new);
+                    decompressor
+                        .decompress_exact(
+                            &self.compressed_scratch,
+                            &mut self.decompress_scratch,
+                            decompressed_length,
+                        )
+                        .map_err(PacketDecodeError::FailedDecompression)
+                }?;
 
-                let mut temp_buf = [0u8; 8192];
-                loop {
-                    let n = decoder
-                        .read(&mut temp_buf)
-                        .map_err(|err| PacketDecodeError::FailedDecompression(err.to_string()))?;
-                    if n == 0 {
-                        break;
-                    }
-                    self.payload_scratch.extend_from_slice(&temp_buf[..n]);
-                }
-
-                if self.payload_scratch.len() != decompressed_length {
-                    return Err(PacketDecodeError::FailedDecompression(format!(
-                        "Declared decompressed length {decompressed_length} but decoded {} bytes",
-                        self.payload_scratch.len()
-                    )));
-                }
-
-                let mut cursor = std::io::Cursor::new(&self.payload_scratch[..]);
+                let mut cursor =
+                    std::io::Cursor::new(&self.decompress_scratch[..decompressed_length]);
                 let packet_id = VarInt::decode(&mut cursor)
                     .map_err(|_| PacketDecodeError::DecodeID)?
                     .0;
                 let packet_id_len = cursor.position() as usize;
 
-                let _ = self.payload_scratch.split_to(packet_id_len);
-                let payload = self
-                    .payload_scratch
-                    .split_to(self.payload_scratch.len())
-                    .freeze();
+                self.payload_scratch.clear();
+                self.payload_scratch.extend_from_slice(
+                    &self.decompress_scratch[packet_id_len..decompressed_length],
+                );
+                let payload = self.payload_scratch.split().freeze();
+                if self.decompress_scratch.capacity() > 2 * 1024 * 1024 {
+                    self.decompress_scratch.truncate(1024 * 1024);
+                    self.decompress_scratch.shrink_to_fit();
+                }
 
+                pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::NetInboundPackets);
+                pumpkin_profiler::profile_count_add!(
+                    pumpkin_profiler::CounterId::NetInboundBytes,
+                    payload.len()
+                );
                 return Ok(RawPacket {
                     id: packet_id,
                     payload,
@@ -202,6 +203,11 @@ impl<R: AsyncRead + Unpin> TCPNetworkDecoder<R> {
                 .split_to(self.payload_scratch.len())
                 .freeze();
 
+            pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::NetInboundPackets);
+            pumpkin_profiler::profile_count_add!(
+                pumpkin_profiler::CounterId::NetInboundBytes,
+                payload.len()
+            );
             return Ok(RawPacket {
                 id: packet_id,
                 payload,
@@ -235,6 +241,11 @@ impl<R: AsyncRead + Unpin> TCPNetworkDecoder<R> {
             .split_to(self.payload_scratch.len())
             .freeze();
 
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::NetInboundPackets);
+        pumpkin_profiler::profile_count_add!(
+            pumpkin_profiler::CounterId::NetInboundBytes,
+            payload.len()
+        );
         Ok(RawPacket {
             id: packet_id,
             payload,
@@ -244,6 +255,7 @@ impl<R: AsyncRead + Unpin> TCPNetworkDecoder<R> {
 
 #[cfg(test)]
 mod tests {
+    use aes::cipher::KeyIvInit;
 
     use std::io::Write;
 

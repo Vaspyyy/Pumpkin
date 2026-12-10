@@ -336,13 +336,22 @@ impl StructurePieceBase for ShipwreckPiece {
                 continue;
             };
 
-            if chunk.get_block_state(&world_pos).to_block_id() == pumpkin_data::Block::WATER.id {
+            if chunk.get_block_state(&world_pos).to_block_id() == pumpkin_data::Block::WATER.id
+                && palette_entry
+                    .properties
+                    .iter()
+                    .any(|p| matches!(p, pumpkin_data::Property::Waterlogged(false)))
+            {
                 let mut modified_entry = palette_entry.clone();
                 if let Some(waterlogged) =
-                    modified_entry.properties.iter_mut().find_map(|p| match p {
-                        pumpkin_data::Property::Waterlogged(w) => Some(w),
-                        _ => None,
-                    })
+                    modified_entry
+                        .properties
+                        .to_mut()
+                        .iter_mut()
+                        .find_map(|p| match p {
+                            pumpkin_data::Property::Waterlogged(w) => Some(w),
+                            _ => None,
+                        })
                 {
                     *waterlogged = true;
                     if let Some(waterlogged_state) =

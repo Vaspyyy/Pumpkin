@@ -134,6 +134,24 @@ pub async fn run(options: DedicatedServerOptions) {
     });
     let plugin_wait_time = pumpkin_server.init_plugins().await;
 
+    if options.profile_on_start {
+        pumpkin_profiler::start("startup");
+        info!("Pumpkin profiler started automatically via --profile-on-start");
+    }
+    if let Some(addr_str) = options.profile_http.as_deref() {
+        match addr_str.parse() {
+            Ok(addr) => {
+                pumpkin_core::command::commands::profiler::start_profiler_http_server(
+                    &pumpkin_server.server.runtime,
+                    addr,
+                );
+            }
+            Err(err) => {
+                warn!("Invalid --profile-http address '{addr_str}': {err}");
+            }
+        }
+    }
+
     let time_elapsed = time.elapsed().saturating_sub(plugin_wait_time);
 
     info!(

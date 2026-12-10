@@ -39,6 +39,7 @@ pub mod poi_scan;
 pub mod portal;
 pub mod raid;
 pub mod random_sequences;
+mod region_scheduler;
 pub mod stopwatches;
 pub mod time;
 pub mod village_siege;
@@ -196,7 +197,7 @@ pub use pumpkin_data::environment_attribute::{Activity, MoonPhase};
 
 use crate::plugin::api::events::{Cancellable, Payload};
 use crate::world::natural_spawner::{SpawnState, spawn_for_chunk};
-use crate::world::player_touch::{pickup_body, touch_entities};
+use crate::world::player_touch::touch_entities;
 use pumpkin_config::lighting::LightingEngineConfig;
 use pumpkin_data::effect::StatusEffect;
 use pumpkin_world::chunk::ChunkHeightmapType::{self, MotionBlocking, WorldSurface};
@@ -218,6 +219,11 @@ fn bedrock_chest_block_actor(state_id: BlockStateId, position: BlockPos) -> Opti
 
 fn tick_entity(entity: &dyn EntityBase, server: &Server) {
     let base = entity.get_entity();
+    pumpkin_profiler::profile_labeled!(
+        pumpkin_profiler::SpanId::EntityTickType,
+        base.entity_type.resource_name
+    );
+    pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::EntitiesTicked);
     base.tick_count.fetch_add(1, Relaxed);
     // Vanilla `rideTick`: a rider starts its tick without motion.
     if base.has_vehicle() {
@@ -302,9 +308,12 @@ pub struct World {
     /// This does not include players.
     pub entities: ArcSwap<Vec<Arc<dyn EntityBase>>>,
     pub(crate) entity_index: Arc<EntityIndex>,
-    island_schedule: std::sync::Mutex<entity_islands::Schedule>,
+    region_scheduler: std::sync::Mutex<region_scheduler::RegionScheduler>,
     /// The world's scoreboard, used for tracking scores, objectives, and display information.
     pub scoreboard: std::sync::Mutex<Scoreboard>,
+    /// Lock-free mirror of `!scoreboard.get_teams().is_empty()` for skipping mutex
+    /// acquisition in `EntityBase::get_team` and `LivingEntity::push_entities`.
+    pub(crate) scoreboard_has_teams: Arc<std::sync::atomic::AtomicBool>,
     /// The world's worldborder, defining the playable area and controlling its expansion or contraction.
     pub worldborder: std::sync::Mutex<Worldborder>,
     /// The world's time, including counting ticks for weather, time cycles, and statistics.
@@ -337,6 +346,15 @@ pub struct World {
     natural_spawn_chunk_cache: std::sync::Mutex<NaturalSpawnChunkCache>,
     pub active_chunks: RwLock<Arc<FxHashSet<Vector2<i32>>>>,
     pub(crate) navigation_change_sequence: std::sync::atomic::AtomicU64,
+    /// Bounded O(1) log of recent collision-changing block updates polled lazily by navigating mobs.
+    pub(crate) recent_navigation_changes: RwLock<std::collections::VecDeque<(u64, BlockPos)>>,
+    /// Live Bedrock player count for skipping Bedrock packet construction when 0.
+    pub(crate) bedrock_player_count: std::sync::atomic::AtomicU32,
+    /// Live potentially-collidable entity count (boats, cushions, shulkers, happy ghasts) for skipping `get_entity_collisions` when 0.
+    pub(crate) collidable_entity_count: std::sync::atomic::AtomicU32,
+    /// Lazily-built flat `[PathType]` lookup table indexed by `BlockStateId` for O(1) pathfinding classification.
+    pub(crate) path_type_lut:
+        std::sync::OnceLock<Box<[crate::entity::ai::pathfinder::node::PathType]>>,
     /// Entities spawned by ticking entities, with their sequential order.
     tick_spawns: std::sync::Mutex<Vec<(u64, i32)>>,
     active_chunk_tracker: std::sync::Mutex<ActiveChunkTracker>,
@@ -499,6 +517,9 @@ impl World {
         chunk_loading.send_change();
         drop(chunk_loading);
 
+        let scoreboard = Scoreboard::default();
+        let scoreboard_has_teams = scoreboard.has_teams_flag();
+
         Self {
             uuid: Uuid::new_v4(),
             level,
@@ -506,8 +527,9 @@ impl World {
             players: ArcSwap::new(Arc::new(Vec::new())),
             entities: ArcSwap::new(Arc::new(Vec::new())),
             entity_index: Arc::default(),
-            island_schedule: std::sync::Mutex::default(),
-            scoreboard: std::sync::Mutex::new(Scoreboard::default()),
+            region_scheduler: std::sync::Mutex::default(),
+            scoreboard: std::sync::Mutex::new(scoreboard),
+            scoreboard_has_teams,
             worldborder: std::sync::Mutex::new(Worldborder::new(
                 0.0,
                 0.0,
@@ -536,6 +558,10 @@ impl World {
             natural_spawn_chunk_cache: std::sync::Mutex::new(NaturalSpawnChunkCache::default()),
             active_chunks: RwLock::new(Arc::default()),
             navigation_change_sequence: std::sync::atomic::AtomicU64::new(0),
+            recent_navigation_changes: RwLock::new(std::collections::VecDeque::with_capacity(256)),
+            bedrock_player_count: std::sync::atomic::AtomicU32::new(0),
+            collidable_entity_count: std::sync::atomic::AtomicU32::new(0),
+            path_type_lut: std::sync::OnceLock::new(),
             tick_spawns: std::sync::Mutex::new(Vec::new()),
             active_chunk_tracker: std::sync::Mutex::new(ActiveChunkTracker::default()),
             pending_forced_entity_chunks: std::sync::Mutex::new(FxHashSet::default()),
@@ -717,11 +743,14 @@ impl World {
             }
         }
 
-        self.spawn_state.store(Arc::new(SpawnState::new(
-            spawnable_chunks,
-            &self.entities,
-            self,
-        )));
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldSpawnStateNew);
+            self.spawn_state.store(Arc::new(SpawnState::new(
+                spawnable_chunks,
+                &self.entities,
+                self,
+            )));
+        }
     }
 
     fn process_poi_chunks(&self) {
@@ -1211,7 +1240,8 @@ impl World {
         packet: &P,
         recipients: impl Iterator<Item = &'a JavaClient>,
     ) {
-        let mut packet_data = None;
+        let mut packet_data: Option<bytes::Bytes> = None;
+        let mut pre_framed: Option<(Option<(usize, u32)>, bytes::Bytes)> = None;
         for recipient in recipients {
             let data = match &packet_data {
                 Some(data) => data,
@@ -1231,6 +1261,22 @@ impl World {
                     }
                 }
             };
+            if recipient.can_bypass_packet_sent() {
+                let comp = recipient.compression();
+                let framed_bytes = match &pre_framed {
+                    Some((cached_comp, framed)) if *cached_comp == comp => Some(framed.clone()),
+                    None => pumpkin_protocol::java::packet_encoder::pre_frame_packet(data, comp)
+                        .ok()
+                        .inspect(|framed| {
+                            pre_framed = Some((comp, framed.clone()));
+                        }),
+                    Some(_) => None,
+                };
+                if let Some(framed) = framed_bytes {
+                    recipient.try_enqueue_pre_framed_wire(framed, data.len());
+                    continue;
+                }
+            }
             recipient.try_enqueue_packet(data.clone());
         }
     }
@@ -1832,63 +1878,110 @@ impl World {
 
     #[expect(clippy::too_many_lines)]
     pub fn tick(self: &Arc<Self>, server: &Arc<Server>) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldTick);
         let start = std::time::Instant::now();
+        let (alloc_start_cnt, alloc_start_bytes) = pumpkin_profiler::thread_alloc_counters();
 
-        self.flush_block_updates();
-        self.flush_synced_block_events();
-        // Scan newly loaded chunks for POIs before the packets, so `/locate poi` finds them.
-        self.process_poi_chunks();
+        let t_pre = std::time::Instant::now();
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldPreTickFlush);
+            self.flush_block_updates();
+            {
+                pumpkin_profiler::profile_scope!(
+                    pumpkin_profiler::SpanId::WorldFlushSyncedBlockEvents
+                );
+                self.flush_synced_block_events();
+            };
+            // Scan newly loaded chunks for POIs before the packets, so `/locate poi` finds them.
+            {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldProcessPoiChunks);
+                self.process_poi_chunks();
+            };
+        };
+        let pre_tick_ns = t_pre.elapsed().as_nanos() as u64;
+
         // Vanilla `processPacketsAndTick` handles every player's queued packets before the level
         // tick advances time and runs scheduled ticks, and so before any player ticks.
         let t_packets = std::time::Instant::now();
-        self.players.load().par_iter().for_each(|player| {
-            player.process_inbound_packets();
-        });
-        let packet_elapsed = t_packets.elapsed();
-        self.update_active_chunks();
-        self.tick_environment();
-        let mut raids = {
-            let mut guard = self
-                .raids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *guard)
-        };
-        raids.tick(self);
         {
-            let mut guard = self
-                .raids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (id, raid) in guard.raid_map.drain() {
-                raids.raid_map.insert(id, raid);
-            }
-            raids.next_id = raids.next_id.max(guard.next_id);
-            *guard = raids;
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldInboundPackets);
+            self.players.load().par_iter().for_each(|player| {
+                player.process_inbound_packets();
+            });
         };
+        let packet_elapsed = t_packets.elapsed();
+
+        let t_active = std::time::Instant::now();
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldUpdateActiveChunks);
+            self.update_active_chunks();
+        };
+        let active_chunks_ns = t_active.elapsed().as_nanos() as u64;
+
+        let t_env = std::time::Instant::now();
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldTickEnvironment);
+            self.tick_environment();
+        };
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldRaidsTick);
+            let mut raids = {
+                let mut guard = self
+                    .raids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            raids.tick(self);
+            {
+                let mut guard = self
+                    .raids
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (id, raid) in guard.raid_map.drain() {
+                    raids.raid_map.insert(id, raid);
+                }
+                raids.next_id = raids.next_id.max(guard.next_id);
+                *guard = raids;
+            };
+        };
+        let env_and_raids_ns = t_env.elapsed().as_nanos() as u64;
 
         let t_chunks = std::time::Instant::now();
-        self.tick_chunks();
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldTickChunks);
+            self.tick_chunks();
+        };
         let chunk_elapsed = t_chunks.elapsed();
 
         let players = self.players.load();
         let player_count = players.len();
 
         let t_players = std::time::Instant::now();
-        players.par_iter().for_each(|player| {
-            player.tick(server);
-        });
-        self.encoded_chunk_cache.clear();
-        // Vanilla `ServerPlayer.pushEntities`: one player after another, not while frozen
-        if server.tick_rate_manager.runs_normally() {
-            for player in players.iter() {
-                player.push_entities();
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldPlayersTick);
+            players.par_iter().for_each(|player| {
+                player.tick(server);
+            });
+            // Keep encoded_chunk_cache persistent across ticks; prune unloaded chunks periodically.
+            if self.encoded_chunk_cache.len() > 32_768 {
+                self.encoded_chunk_cache
+                    .retain(|_, entry| entry.chunk_ref.strong_count() > 0);
             }
-        }
-        // One player after another, before entities move, like vanilla `doTick` after the
-        // level tick
-        for player in players.iter() {
-            touch_entities(self, player);
+        };
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldPlayersPushAndTouch);
+            // Vanilla `ServerPlayer.pushEntities`: one player after another, not while frozen
+            if server.tick_rate_manager.runs_normally() {
+                for player in players.iter() {
+                    player.push_entities();
+                }
+            }
+            // One player after another, before entities move, like vanilla `doTick` after the
+            // level tick
+            for player in players.iter() {
+                touch_entities(self, player);
+            }
         }
         let player_elapsed = t_players.elapsed();
 
@@ -1899,22 +1992,43 @@ impl World {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let active_chunk_count = active_chunks.len();
         let level_for_entities = self.level.clone();
 
         let t_entities = std::time::Instant::now();
-        let tickable: Vec<_> = entities_to_tick
-            .par_iter()
-            .filter_map(|entity| {
-                let entity_chunk = entity.get_entity().chunk_pos.load();
-                if !active_chunks.contains(&entity_chunk) {
-                    return None;
-                }
-                if !level_for_entities.is_chunk_loaded(&entity_chunk) {
-                    return None;
-                }
-                Some((entity, entity_chunk))
-            })
-            .collect();
+        let t_plan = std::time::Instant::now();
+        let tickable: Vec<_> = {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldEntitiesFilter);
+            if entities_to_tick.len() >= 256 {
+                entities_to_tick
+                    .par_iter()
+                    .filter_map(|entity| {
+                        let entity_chunk = entity.get_entity().chunk_pos.load();
+                        if !active_chunks.contains(&entity_chunk) {
+                            return None;
+                        }
+                        if !level_for_entities.is_chunk_loaded(&entity_chunk) {
+                            return None;
+                        }
+                        Some((entity, entity_chunk))
+                    })
+                    .collect()
+            } else {
+                entities_to_tick
+                    .iter()
+                    .filter_map(|entity| {
+                        let entity_chunk = entity.get_entity().chunk_pos.load();
+                        if !active_chunks.contains(&entity_chunk) {
+                            return None;
+                        }
+                        if !level_for_entities.is_chunk_loaded(&entity_chunk) {
+                            return None;
+                        }
+                        Some((entity, entity_chunk))
+                    })
+                    .collect()
+            }
+        };
 
         let despawns_in_peaceful = |entity: &dyn EntityBase| {
             !entity.get_entity().entity_type.allowed_in_peaceful && entity.get_mob().is_some()
@@ -1933,68 +2047,9 @@ impl World {
                     || base.has_vehicle()
             })
         };
-        // Discarding a mob can dismount riders and release a leash at a saved position.
-        // Entities that can affect each other tick in list order; separate islands run in
-        // parallel.
-        let islands_config = &server.advanced_config.world.entity_islands;
-        let plan_islands = !needs_ordered_entity_ticks
-            && !entity_islands::plugins_observe_entity_ticks(server)
-            && self
-                .island_schedule
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .should_plan(tickable.len());
-        let islands = if plan_islands {
-            let islands = (|| {
-                let reports: Vec<_> = tickable
-                    .par_iter()
-                    .map(|(entity, _)| {
-                        entity_islands::EntityReach::of(entity.as_ref(), islands_config)
-                    })
-                    .collect();
-                let block_write_checks: Vec<_> = reports
-                    .iter()
-                    .zip(&tickable)
-                    .map(|(report, (entity, _))| report.block_write_check(entity.as_ref()))
-                    .collect();
-                let mut reaches = entity_islands::resolve(reports, islands_config)?;
-                entity_islands::prune_block_writes(self, &mut reaches, &block_write_checks)?;
-                let nodes: Vec<_> = tickable
-                    .iter()
-                    .map(|(entity, _)| entity.get_entity().entity_id)
-                    .zip(reaches)
-                    .collect();
-                let ticking: FxHashSet<i32> = nodes.iter().map(|(id, _)| *id).collect();
-                let idle_entities: Vec<_> = entities_to_tick
-                    .iter()
-                    .map(|entity| entity.get_entity())
-                    .filter(|entity| !ticking.contains(&entity.entity_id))
-                    .map(|entity| (entity.entity_id, entity.bounding_box.load()))
-                    .collect();
-                // Includes the vehicle, like the pickup area.
-                let player_bodies: Vec<_> = players
-                    .iter()
-                    .map(|player| (player.get_entity().entity_id, pickup_body(player).0))
-                    .collect();
-                let mut islands =
-                    entity_islands::partition(&nodes, &idle_entities, &player_bodies)?;
-                // Start the largest islands first.
-                islands
-                    .islands
-                    .sort_by_key(|island| std::cmp::Reverse(island.len()));
-                Some(islands)
-            })();
-            let parallel = self
-                .island_schedule
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_plan(islands.as_ref().map_or(tickable.len(), |islands| {
-                    islands.islands.first().map_or(0, Vec::len)
-                }));
-            islands.filter(|_| parallel)
-        } else {
-            None
-        };
+        let use_region_waves = !needs_ordered_entity_ticks
+            && tickable.len() >= region_scheduler::PARALLEL_ENTITY_THRESHOLD
+            && !entity_islands::plugins_observe_entity_ticks(server);
         let first_order = self.level.reserve_entity_tick_orders(tickable.len());
         let set_turn_order = |index: usize| {
             order::set_entity_order(Some(first_order + index as u64 * order::ORDERS_PER_ENTITY));
@@ -2017,51 +2072,116 @@ impl World {
             despawns_in_peaceful(tickable[index].0.as_ref())
                 && self.level_info.load().difficulty == Difficulty::Peaceful
         };
-        if let Some(islands) = islands {
-            // A late switch to Peaceful can require removals with unbounded effects.
-            // Skip the mob's turn. Other entities can still find, damage, or kill it
-            // before the serial discard runs.
-            let mut deferred: Vec<_> = islands
-                .islands
-                .par_iter()
-                .with_max_len(1)
-                .flat_map_iter(|island| {
-                    let mut deferred = Vec::new();
-                    for &index in island {
-                        if tickable[index].0.get_entity().is_removed() {
-                            continue;
+
+        let entities_plan_ns: u64;
+        let t_ent_exec: std::time::Instant;
+        if use_region_waves {
+            let mut scheduler = self
+                .region_scheduler
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let total_regions = {
+                pumpkin_profiler::profile_scope!(
+                    pumpkin_profiler::SpanId::WorldEntitiesIslandsPlan
+                );
+                pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::IslandsPlannedTicks);
+                scheduler.partition(
+                    tickable
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (_, chunk))| (index, *chunk)),
+                )
+            };
+            entities_plan_ns = t_plan.elapsed().as_nanos() as u64;
+            t_ent_exec = std::time::Instant::now();
+            {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldEntitiesTick);
+                let any_parallel_wave = scheduler.waves().iter().any(|wave| wave.len() > 1);
+                if any_parallel_wave {
+                    pumpkin_profiler::profile_count!(
+                        pumpkin_profiler::CounterId::IslandsParallelTicks
+                    );
+                } else {
+                    pumpkin_profiler::profile_count!(
+                        pumpkin_profiler::CounterId::IslandsSerialFallbackTicks
+                    );
+                }
+                pumpkin_profiler::profile_count_add!(
+                    pumpkin_profiler::CounterId::IslandsTotalCreated,
+                    total_regions
+                );
+                let mut deferred_all: Vec<usize> = Vec::new();
+                for wave in scheduler.waves() {
+                    if wave.is_empty() {
+                        continue;
+                    }
+                    let wave_entities: usize = wave.iter().map(Vec::len).sum();
+                    if wave.len() == 1 || wave_entities < 32 {
+                        for region in wave {
+                            for &index in region {
+                                if tickable[index].0.get_entity().is_removed() {
+                                    continue;
+                                }
+                                if should_discard(index) {
+                                    deferred_all.push(index);
+                                } else {
+                                    set_turn_order(index);
+                                    tick_entity(tickable[index].0.as_ref(), server);
+                                }
+                            }
                         }
-                        if should_discard(index) {
-                            deferred.push(index);
-                        } else {
-                            #[cfg(debug_assertions)]
-                            entity_islands::enter(
-                                &islands,
-                                tickable[index].0.get_entity().entity_id,
-                            );
-                            set_turn_order(index);
-                            tick_entity(tickable[index].0.as_ref(), server);
-                        }
+                        order::set_entity_order(None);
+                    } else {
+                        let wave_deferred: Vec<usize> = wave
+                            .par_iter()
+                            .with_max_len(1)
+                            .flat_map_iter(|region| {
+                                let mut deferred = Vec::new();
+                                for &index in region {
+                                    if tickable[index].0.get_entity().is_removed() {
+                                        continue;
+                                    }
+                                    if should_discard(index) {
+                                        deferred.push(index);
+                                    } else {
+                                        set_turn_order(index);
+                                        tick_entity(tickable[index].0.as_ref(), server);
+                                    }
+                                }
+                                order::set_entity_order(None);
+                                deferred
+                            })
+                            .collect();
+                        deferred_all.extend(wave_deferred);
+                    }
+                }
+                drop(scheduler);
+                if !deferred_all.is_empty() {
+                    deferred_all.sort_unstable();
+                    for index in deferred_all {
+                        discard_peaceful_mob(index);
                     }
                     order::set_entity_order(None);
-                    #[cfg(debug_assertions)]
-                    entity_islands::leave();
-                    deferred
-                })
-                .collect();
-            deferred.sort_unstable();
-            for index in deferred {
-                discard_peaceful_mob(index);
-            }
-            order::set_entity_order(None);
-            // Position riders outside the parallel workers, including links established
-            // externally after the tick was planned.
-            tickable.par_iter().for_each(|(entity, _)| {
-                if !entity.is_passenger() && entity.get_entity().has_passengers() {
-                    crate::entity::ride_tick_riders(entity.as_ref());
                 }
-            });
+                if tickable.iter().any(|(entity, _)| {
+                    !entity.is_passenger() && entity.get_entity().has_passengers()
+                }) {
+                    tickable.par_iter().for_each(|(entity, _)| {
+                        if !entity.is_passenger() && entity.get_entity().has_passengers() {
+                            crate::entity::ride_tick_riders(entity.as_ref());
+                        }
+                    });
+                }
+            }
         } else {
+            entities_plan_ns = t_plan.elapsed().as_nanos() as u64;
+            t_ent_exec = std::time::Instant::now();
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldEntitiesTick);
+            if !tickable.is_empty() {
+                pumpkin_profiler::profile_count!(
+                    pumpkin_profiler::CounterId::IslandsSerialFallbackTicks
+                );
+            }
             let ticking = std::cell::OnceCell::new();
             for (index, (entity, _)) in tickable.iter().enumerate() {
                 let base = entity.get_entity();
@@ -2100,52 +2220,104 @@ impl World {
             }
             order::set_entity_order(None);
         }
-        self.order_tick_spawns();
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldEntitiesOrderSpawns);
+            self.order_tick_spawns();
+        };
+        let entities_tick_ns = t_ent_exec.elapsed().as_nanos() as u64;
         let entity_elapsed = t_entities.elapsed();
 
+        let t_tracker = std::time::Instant::now();
         // Like vanilla `sendChanges`: before the next tick's packets
         for player in players.iter() {
             player.send_velocity_changes();
         }
         self.entity_tracker.update_all(self);
+        let entity_tracker_ns = t_tracker.elapsed().as_nanos() as u64;
 
+        let t_be = std::time::Instant::now();
         let mut block_entities: Vec<Arc<dyn BlockEntity>> = Vec::new();
-        if self.block_entities.len() < active_chunks.len() {
-            for chunk_block_entities in &self.block_entities {
-                if active_chunks.contains(chunk_block_entities.key()) {
-                    block_entities.extend(chunk_block_entities.values().cloned());
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldBlockEntitiesCollect);
+            if self.block_entities.len() < active_chunks.len() {
+                for chunk_block_entities in &self.block_entities {
+                    if active_chunks.contains(chunk_block_entities.key()) {
+                        block_entities.extend(chunk_block_entities.values().cloned());
+                    }
                 }
-            }
-        } else {
-            for chunk_pos in active_chunks.iter() {
-                if let Some(chunk_block_entities) = self.block_entities.get(chunk_pos) {
-                    block_entities.extend(chunk_block_entities.values().cloned());
+            } else {
+                for chunk_pos in active_chunks.iter() {
+                    if let Some(chunk_block_entities) = self.block_entities.get(chunk_pos) {
+                        block_entities.extend(chunk_block_entities.values().cloned());
+                    }
                 }
             }
         }
         let block_entity_count = block_entities.len();
 
-        let t_be = std::time::Instant::now();
-        block_entities.par_chunks(16).for_each(|batch| {
-            for be in batch {
-                be.tick(self);
-            }
-        });
-        // Drained after all ticks, so changes (hopper -> chest) land in the same tick.
-        self.flush_comparator_updates(&block_entities);
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldBlockEntitiesTick);
+            block_entities.par_chunks(16).for_each(|batch| {
+                for be in batch {
+                    pumpkin_profiler::profile_labeled!(
+                        pumpkin_profiler::SpanId::WorldBlockEntityType,
+                        be.resource_location()
+                    );
+                    be.tick(self);
+                }
+            });
+        };
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldFlushComparators);
+            // Drained after all ticks, so changes (hopper -> chest) land in the same tick.
+            self.flush_comparator_updates(&block_entities);
+        };
         let block_entity_elapsed = t_be.elapsed();
 
-        self.level
-            .chunk_loading
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .send_change();
+        let t_tail = std::time::Instant::now();
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldChunkLoadingNotify);
+            self.level
+                .chunk_loading
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .send_change();
+        };
 
         if let Some(ref fight_mutex) = self.dragon_fight {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldDragonFightTick);
             dragon_fight::DragonFight::tick(fight_mutex, self);
         }
+        let tail_flush_ns = t_tail.elapsed().as_nanos() as u64;
 
         let total_elapsed = start.elapsed();
+        if pumpkin_profiler::is_enabled() {
+            let (alloc_end_cnt, alloc_end_bytes) = pumpkin_profiler::thread_alloc_counters();
+            pumpkin_profiler::record_tick_sample(pumpkin_profiler::TickSample {
+                tick_number: server.tick_count.load(Ordering::Relaxed),
+                ts_offset_ns: 0,
+                total_ns: total_elapsed.as_nanos() as u64,
+                phases: pumpkin_profiler::TickPhasesNs {
+                    pre_tick_ns,
+                    inbound_packets_ns: packet_elapsed.as_nanos() as u64,
+                    active_chunks_ns,
+                    env_and_raids_ns,
+                    chunks_tick_ns: chunk_elapsed.as_nanos() as u64,
+                    players_ns: player_elapsed.as_nanos() as u64,
+                    entities_plan_ns,
+                    entities_tick_ns,
+                    entity_tracker_ns,
+                    block_entities_ns: block_entity_elapsed.as_nanos() as u64,
+                    tail_flush_ns,
+                },
+                entities: entity_count as u32,
+                players: player_count as u32,
+                active_chunks: active_chunk_count as u32,
+                block_entities: block_entity_count as u32,
+                alloc_count: alloc_end_cnt.wrapping_sub(alloc_start_cnt),
+                alloc_bytes: alloc_end_bytes.wrapping_sub(alloc_start_bytes),
+            });
+        }
         if total_elapsed.as_millis() > 50 {
             debug!(
                 "Slow Tick [{}ms]: Packets: {:?} | Chunks: {:?} | Players({}): {:?} | Entities({}): {:?} | Block Entities({}): {:?}",
@@ -2187,16 +2359,45 @@ impl World {
             .navigation_change_sequence
             .fetch_add(1, Ordering::AcqRel)
             + 1;
-        let entities = self.entities.load_full();
-        for entity in entities.iter() {
-            if let Some(mob) = entity.get_mob() {
-                mob.get_mob_entity()
-                    .on_navigation_block_changed(*position, self.uuid, sequence);
-            }
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::BlockSendUpdated);
+        let mut log = self
+            .recent_navigation_changes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if log.len() >= 4096 {
+            log.pop_front();
+        }
+        log.push_back((sequence, *position));
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_encoded_chunk_at(&self, position: BlockPos) {
+        if self.encoded_chunk_cache.is_empty() {
+            return;
+        }
+        let chunk_pos = position.chunk_position();
+        self.encoded_chunk_cache.remove(&chunk_pos);
+        // Border edits can alter neighbor chunk sky/block lighting.
+        let lx = position.0.x & 15;
+        let lz = position.0.z & 15;
+        if lx == 0 {
+            self.encoded_chunk_cache
+                .remove(&Vector2::new(chunk_pos.x - 1, chunk_pos.y));
+        } else if lx == 15 {
+            self.encoded_chunk_cache
+                .remove(&Vector2::new(chunk_pos.x + 1, chunk_pos.y));
+        }
+        if lz == 0 {
+            self.encoded_chunk_cache
+                .remove(&Vector2::new(chunk_pos.x, chunk_pos.y - 1));
+        } else if lz == 15 {
+            self.encoded_chunk_cache
+                .remove(&Vector2::new(chunk_pos.x, chunk_pos.y + 1));
         }
     }
 
     pub fn register_block_change(&self, position: BlockPos, block_state_id: BlockStateId) {
+        self.invalidate_encoded_chunk_at(position);
         self.unsent_block_changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2212,12 +2413,14 @@ impl World {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (pos, state_id) in changes {
+            self.invalidate_encoded_chunk_at(*pos);
             guard.insert(*pos, *state_id);
         }
     }
 
     #[expect(clippy::too_many_lines)]
     pub fn flush_block_updates(&self) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldFlushBlockUpdates);
         let mut block_state_updates_by_chunk_section: HashMap<
             Vector3<i32>,
             Vec<(BlockPos, BlockStateId)>,
@@ -2229,6 +2432,13 @@ impl World {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
+        if changes.is_empty() {
+            return;
+        }
+        pumpkin_profiler::profile_count_add!(
+            pumpkin_profiler::CounterId::BlockUpdatesFlushed,
+            changes.len()
+        );
         for (position, block_state_id) in changes {
             let chunk_section = chunk_section_from_pos(&position);
             block_state_updates_by_chunk_section
@@ -2236,6 +2446,8 @@ impl World {
                 .or_default()
                 .push((position, block_state_id));
         }
+
+        let has_bedrock = self.bedrock_player_count.load(Ordering::Relaxed) > 0;
 
         // TODO: only send packet to players who have the chunks loaded
         // TODO: Send light updates to update the wire directly next to a broken block
@@ -2246,12 +2458,21 @@ impl World {
             let chunk_pos = Vector2::new(chunk_section.x, chunk_section.z);
             if updates.len() == 1 {
                 let (block_pos, block_state_id) = updates[0];
-                let be_block_id = BlockState::to_be_network_id(block_state_id);
-                self.broadcast_to_chunk_editioned(
-                    chunk_pos,
-                    &CBlockUpdate::new(block_pos, i32::from(block_state_id.as_u16()).into()),
-                    &pumpkin_protocol::bedrock::client::CUpdateBlock::new(block_pos, be_block_id),
-                );
+                let java_pkt =
+                    CBlockUpdate::new(block_pos, i32::from(block_state_id.as_u16()).into());
+                if has_bedrock {
+                    let be_block_id = BlockState::to_be_network_id(block_state_id);
+                    self.broadcast_to_chunk_editioned(
+                        chunk_pos,
+                        &java_pkt,
+                        &pumpkin_protocol::bedrock::client::CUpdateBlock::new(
+                            block_pos,
+                            be_block_id,
+                        ),
+                    );
+                } else {
+                    self.broadcast_to_chunk(chunk_pos, &java_pkt);
+                }
                 if let Some(block_entity) = self.get_block_entity(&block_pos)
                     && let Some(nbt) = block_entity.chunk_data_nbt()
                 {
@@ -2265,7 +2486,9 @@ impl World {
                         ),
                     );
                 }
-                if let Some(data) = self.bedrock_block_entity_data(block_state_id, block_pos) {
+                if has_bedrock
+                    && let Some(data) = self.bedrock_block_entity_data(block_state_id, block_pos)
+                {
                     self.broadcast_to_chunk_bedrock(
                         chunk_pos,
                         &CBlockActorData::new(block_pos, data),
@@ -2274,28 +2497,13 @@ impl World {
             } else {
                 let players = self.players.load();
                 let mut java_recipients = Vec::new();
+                let mut bedrock_recipients = Vec::new();
 
-                let recipients = players.iter().filter(|p| {
+                for p in players.iter().filter(|p| {
                     p.watched_section
                         .load()
                         .is_within_distance(chunk_pos.x, chunk_pos.y)
-                });
-
-                let mut bedrock_packets = Vec::new();
-                for (block_pos, block_state_id) in &updates {
-                    let be_block_id = BlockState::to_be_network_id(*block_state_id);
-                    let update_packet = pumpkin_protocol::bedrock::client::CUpdateBlock::new(
-                        *block_pos,
-                        be_block_id,
-                    );
-                    let actor_packet = self
-                        .bedrock_block_entity_data(*block_state_id, *block_pos)
-                        .map(|data| CBlockActorData::new(*block_pos, data));
-                    bedrock_packets.push((update_packet, actor_packet));
-                }
-
-                let mut bedrock_recipients = Vec::new();
-                for p in recipients {
+                }) {
                     match p.client.as_ref() {
                         ClientPlatform::Java(java_client) => java_recipients.push(java_client),
                         ClientPlatform::Bedrock(be_client) => {
@@ -2305,15 +2513,29 @@ impl World {
                     }
                 }
 
-                for be_client in bedrock_recipients {
-                    for (update_packet, actor_packet) in &bedrock_packets {
-                        if let Ok(data) = be_client.serialize_packet(update_packet) {
-                            be_client.try_enqueue_packet(data);
-                        }
-                        if let Some(actor_packet) = actor_packet
-                            && let Ok(data) = be_client.serialize_packet(actor_packet)
-                        {
-                            be_client.try_enqueue_packet(data);
+                if !bedrock_recipients.is_empty() {
+                    let mut bedrock_packets = Vec::with_capacity(updates.len());
+                    for (block_pos, block_state_id) in &updates {
+                        let be_block_id = BlockState::to_be_network_id(*block_state_id);
+                        let update_packet = pumpkin_protocol::bedrock::client::CUpdateBlock::new(
+                            *block_pos,
+                            be_block_id,
+                        );
+                        let actor_packet = self
+                            .bedrock_block_entity_data(*block_state_id, *block_pos)
+                            .map(|data| CBlockActorData::new(*block_pos, data));
+                        bedrock_packets.push((update_packet, actor_packet));
+                    }
+                    for be_client in bedrock_recipients {
+                        for (update_packet, actor_packet) in &bedrock_packets {
+                            if let Ok(data) = be_client.serialize_packet(update_packet) {
+                                be_client.try_enqueue_packet(data);
+                            }
+                            if let Some(actor_packet) = actor_packet
+                                && let Ok(data) = be_client.serialize_packet(actor_packet)
+                            {
+                                be_client.try_enqueue_packet(data);
+                            }
                         }
                     }
                 }
@@ -2340,30 +2562,32 @@ impl World {
                 }
             }
 
-            let mut bedrock_water_packets = Vec::new();
-            for (block_pos, block_state_id) in &updates {
-                let water_state = bedrock_water_state(*block_state_id);
-                let packet = pumpkin_protocol::bedrock::client::CUpdateBlock::with_layer(
-                    *block_pos,
-                    BlockState::to_be_network_id(water_state),
-                    1,
-                );
-                bedrock_water_packets.push(packet);
-            }
+            if has_bedrock {
+                let mut bedrock_water_packets = Vec::with_capacity(updates.len());
+                for (block_pos, block_state_id) in &updates {
+                    let water_state = bedrock_water_state(*block_state_id);
+                    let packet = pumpkin_protocol::bedrock::client::CUpdateBlock::with_layer(
+                        *block_pos,
+                        BlockState::to_be_network_id(water_state),
+                        1,
+                    );
+                    bedrock_water_packets.push(packet);
+                }
 
-            if !bedrock_water_packets.is_empty() {
-                let players = self.players.load();
-                let recipients = players.iter().filter(|player| {
-                    player
-                        .watched_section
-                        .load()
-                        .is_within_distance(chunk_pos.x, chunk_pos.y)
-                });
-                for player in recipients {
-                    if let ClientPlatform::Bedrock(client) = player.client.as_ref() {
-                        for packet in &bedrock_water_packets {
-                            if let Ok(data) = client.serialize_packet(packet) {
-                                client.try_enqueue_packet(data);
+                if !bedrock_water_packets.is_empty() {
+                    let players = self.players.load();
+                    let recipients = players.iter().filter(|player| {
+                        player
+                            .watched_section
+                            .load()
+                            .is_within_distance(chunk_pos.x, chunk_pos.y)
+                    });
+                    for player in recipients {
+                        if let ClientPlatform::Bedrock(client) = player.client.as_ref() {
+                            for packet in &bedrock_water_packets {
+                                if let Ok(data) = client.serialize_packet(packet) {
+                                    client.try_enqueue_packet(data);
+                                }
                             }
                         }
                     }
@@ -2468,80 +2692,105 @@ impl World {
         let tick_data = self.level.get_tick_data(&active_chunks, random_tick_speed);
 
         // 1. Parallel Block Ticks via Rayon
-        let world = self.clone();
-        tick_data
-            .block_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let block = world.get_block(&pos);
-                    if let Some(pumpkin_block) = world.block_registry.get_pumpkin_block(block.id) {
-                        pumpkin_block.on_scheduled_tick(OnScheduledTickArgs {
-                            world: &world,
-                            block,
-                            position: &pos,
-                        });
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickBlockScheduled);
+            pumpkin_profiler::profile_count_add!(
+                pumpkin_profiler::CounterId::ScheduledBlockTicks,
+                tick_data.block_ticks.len()
+            );
+            let world = self.clone();
+            tick_data
+                .block_ticks
+                .par_chunks(BATCH_SIZE)
+                .for_each(|batch| {
+                    let world = world.clone();
+                    for scheduled_tick in batch {
+                        let pos = scheduled_tick.position;
+                        let block = world.get_block(&pos);
+                        if let Some(pumpkin_block) =
+                            world.block_registry.get_pumpkin_block(block.id)
+                        {
+                            pumpkin_block.on_scheduled_tick(OnScheduledTickArgs {
+                                world: &world,
+                                block,
+                                position: &pos,
+                            });
+                        }
                     }
-                }
-            });
+                });
+        };
 
         // 2. Parallel Fluid Ticks via Rayon
-        let world = self.clone();
-        tick_data
-            .fluid_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let fluid = world.get_fluid(&pos);
-                    if let Some(pumpkin_fluid) = world.block_registry.get_pumpkin_fluid(fluid.id) {
-                        pumpkin_fluid.on_scheduled_tick(&world, fluid, &pos);
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickFluidScheduled);
+            pumpkin_profiler::profile_count_add!(
+                pumpkin_profiler::CounterId::ScheduledFluidTicks,
+                tick_data.fluid_ticks.len()
+            );
+            let world = self.clone();
+            tick_data
+                .fluid_ticks
+                .par_chunks(BATCH_SIZE)
+                .for_each(|batch| {
+                    let world = world.clone();
+                    for scheduled_tick in batch {
+                        let pos = scheduled_tick.position;
+                        let fluid = world.get_fluid(&pos);
+                        if let Some(pumpkin_fluid) =
+                            world.block_registry.get_pumpkin_fluid(fluid.id)
+                        {
+                            pumpkin_fluid.on_scheduled_tick(&world, fluid, &pos);
+                        }
                     }
-                }
-            });
+                });
+        };
 
         // 3. Parallel Random Ticks via Rayon
-        let world = self.clone();
-        tick_data
-            .random_ticks
-            .par_chunks(BATCH_SIZE)
-            .for_each(|batch| {
-                let world = world.clone();
-                for scheduled_tick in batch {
-                    let pos = scheduled_tick.position;
-                    let (block, fluid) =
-                        match (scheduled_tick.tick_block, scheduled_tick.tick_fluid) {
-                            (true, true) => {
-                                let (b, f) = world.get_block_and_fluid(&pos);
-                                (Some(b), Some(f))
-                            }
-                            (true, false) => (Some(world.get_block(&pos)), None),
-                            (false, true) => (None, Some(world.get_fluid(&pos))),
-                            (false, false) => (None, None),
-                        };
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickRandom);
+            pumpkin_profiler::profile_count_add!(
+                pumpkin_profiler::CounterId::RandomTicksExecuted,
+                tick_data.random_ticks.len()
+            );
+            let world = self.clone();
+            tick_data
+                .random_ticks
+                .par_chunks(BATCH_SIZE)
+                .for_each(|batch| {
+                    let world = world.clone();
+                    for scheduled_tick in batch {
+                        let pos = scheduled_tick.position;
+                        let (block, fluid) =
+                            match (scheduled_tick.tick_block, scheduled_tick.tick_fluid) {
+                                (true, true) => {
+                                    let (b, f) = world.get_block_and_fluid(&pos);
+                                    (Some(b), Some(f))
+                                }
+                                (true, false) => (Some(world.get_block(&pos)), None),
+                                (false, true) => (None, Some(world.get_fluid(&pos))),
+                                (false, false) => (None, None),
+                            };
 
-                    if let Some(block) = block
-                        && let Some(pumpkin_block) =
-                            world.block_registry.get_pumpkin_block(block.id)
-                    {
-                        pumpkin_block.random_tick(RandomTickArgs {
-                            world: &world,
-                            block,
-                            position: &pos,
-                        });
-                    }
+                        if let Some(block) = block
+                            && let Some(pumpkin_block) =
+                                world.block_registry.get_pumpkin_block(block.id)
+                        {
+                            pumpkin_block.random_tick(RandomTickArgs {
+                                world: &world,
+                                block,
+                                position: &pos,
+                            });
+                        }
 
-                    if let Some(fluid) = fluid
-                        && let Some(pumpkin_fluid) =
-                            world.block_registry.get_pumpkin_fluid(fluid.id)
-                    {
-                        pumpkin_fluid.random_tick(fluid, &world, &pos);
+                        if let Some(fluid) = fluid
+                            && let Some(pumpkin_fluid) =
+                                world.block_registry.get_pumpkin_fluid(fluid.id)
+                        {
+                            pumpkin_fluid.random_tick(fluid, &world, &pos);
+                        }
                     }
-                }
-            });
+                });
+        };
 
         // 4. Calculate Spawn List (Sequential setup)
         let spawn_state = self.spawn_state.load();
@@ -2557,12 +2806,16 @@ impl World {
         let spawn_list = spawn_list_for_tick(self, &spawn_state, spawn_mobs, spawn_enemies);
 
         // 5. Chunk Weather (thunder, ice, snow, cauldron precipitation)
-        for &chunk_pos in active_chunks.iter() {
-            self.tick_chunk_weather(chunk_pos, random_tick_speed);
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickWeather);
+            for &chunk_pos in active_chunks.iter() {
+                self.tick_chunk_weather(chunk_pos, random_tick_speed);
+            }
         }
 
         // 6. Sequential Chunk Spawners (vanilla `tickSpawningChunks`)
         if !spawn_list.is_empty() {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickSpawning);
             let mut spawning_chunks = Vec::new();
             for pos in active_chunks.iter() {
                 if let Some(chunk) = self.level.read_chunk_sync(pos, std::clone::Clone::clone) {
@@ -2578,6 +2831,7 @@ impl World {
         }
 
         if spawn_mobs && self.dimension == Dimension::OVERWORLD {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickSpecialSpawners);
             self.phantom_spawner.tick(self, spawn_enemies);
             self.cat_spawner.tick(self);
             self.village_siege.tick(self, spawn_enemies);
@@ -2586,16 +2840,19 @@ impl World {
 
         // Batch these cheap lookups and atomic increments to avoid waking Rayon
         // workers for tiny tasks every tick, while retaining parallelism for large sets.
-        let loaded_chunks = self.level.loaded_chunks.clone();
-        let active_chunks_vec: Vec<_> = active_chunks.iter().copied().collect();
-        active_chunks_vec
-            .par_iter()
-            .with_min_len(INHABITED_TIME_BATCH_SIZE)
-            .for_each(|pos| {
-                if let Some(chunk) = loaded_chunks.get(pos) {
-                    chunk.inhabited_time.fetch_add(1, Relaxed);
-                }
-            });
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickInhabitedTime);
+            let loaded_chunks = self.level.loaded_chunks.clone();
+            let active_chunks_vec: Vec<_> = active_chunks.iter().copied().collect();
+            active_chunks_vec
+                .par_iter()
+                .with_min_len(INHABITED_TIME_BATCH_SIZE)
+                .for_each(|pos| {
+                    if let Some(chunk) = loaded_chunks.get(pos) {
+                        chunk.inhabited_time.fetch_add(1, Relaxed);
+                    }
+                });
+        }
     }
 
     pub fn contains_any_liquid(&self, bounding_box: BoundingBox) -> bool {
@@ -2793,69 +3050,165 @@ impl World {
         entity: &dyn EntityBase,
     ) -> (Vec<BoundingBox>, Vec<(usize, BlockPos)>) {
         let mut collisions = Vec::new();
-
         let mut positions = Vec::new();
-
-        let min = BlockPos::floored_v(bounding_box.min.add_raw(0.0, -0.50001, 0.0));
-        let max = bounding_box.max_block_pos();
-        let pos_iter = BlockPos::iterate(min, max);
-        let ignored = entity.ignored_block_collisions();
-
-        for pos in pos_iter {
-            if ignored.is_some_and(|(below, slope)| pos == below || slope == Some(pos)) {
-                continue;
-            }
-            let state = self.get_block_state(&pos);
-
-            if state.is_air() {
-                continue;
-            }
-
-            let block = Block::from_state_id(state.id);
-            let mut collided = false;
-
-            if block == &Block::POWDER_SNOW {
-                if let Some(shape) =
-                    crate::block::blocks::powder_snow::collision_shape_for_entity(entity, &pos)
-                {
-                    let shape = shape.at_pos(pos);
-                    if shape.intersects(&bounding_box) {
-                        collided = true;
-                        collisions.push(shape);
-                    }
-                }
-            } else if block == &Block::LAVA || block == &Block::WATER {
-                if let Some(shape) =
-                    Self::liquid_collision_shape_for_entity(entity, self, &pos, state.id)
-                {
-                    let shape = shape.at_pos(pos);
-                    if shape.intersects(&bounding_box) {
-                        collided = true;
-                        collisions.push(shape);
-                    }
-                }
-            } else {
-                for shape in state.get_block_collision_shapes_at(&pos) {
-                    let shape = shape.at_pos(pos);
-                    if shape.intersects(&bounding_box) {
-                        collided = true;
-                        collisions.push(shape);
-                    }
-                }
-            }
-
-            if collided {
-                positions.push((collisions.len(), pos));
-            }
-        }
-
+        self.collect_block_collisions(bounding_box, entity, &mut collisions, &mut positions);
         (collisions, positions)
     }
 
-    fn liquid_collision_shape_for_entity(
+    /// Collects block collision shapes overlapping `bounding_box` into caller-provided
+    /// reusable buffers, locking each touched chunk and its `block_sections` at most once.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "chunk-batched block collision scan avoids per-block DashMap and RwLock lookups"
+    )]
+    pub fn collect_block_collisions(
+        &self,
+        bounding_box: BoundingBox,
         entity: &dyn EntityBase,
-        world: &Self,
+        collisions: &mut Vec<BoundingBox>,
+        positions: &mut Vec<(usize, BlockPos)>,
+    ) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::EntityGetBlockCollisions);
+        collisions.clear();
+        positions.clear();
+
+        let min = BlockPos::floored_v(bounding_box.min.add_raw(0.0, -0.50001, 0.0));
+        let max = bounding_box.max_block_pos();
+        if min.0.x > max.0.x || min.0.y > max.0.y || min.0.z > max.0.z {
+            return;
+        }
+        let y_min = min.0.y.max(self.get_bottom_y());
+        let y_max = max.0.y.min(self.get_top_y());
+        if y_min > y_max {
+            return;
+        }
+        let ignored = entity.ignored_block_collisions();
+
+        let min_cx = min.0.x >> 4;
+        let max_cx = max.0.x >> 4;
+        let min_cz = min.0.z >> 4;
+        let max_cz = max.0.z >> 4;
+        let air_id = Block::AIR.default_state.id;
+
+        for cx in min_cx..=max_cx {
+            let x_start = min.0.x.max(cx << 4);
+            let x_end = max.0.x.min((cx << 4) + 15);
+            for cz in min_cz..=max_cz {
+                let z_start = min.0.z.max(cz << 4);
+                let z_end = max.0.z.min((cz << 4) + 15);
+                let chunk_coord = Vector2::new(cx, cz);
+                let Some(chunk_entry) = self.level.loaded_chunks.get(&chunk_coord) else {
+                    continue;
+                };
+                let chunk = chunk_entry.value();
+                let sections = chunk
+                    .section
+                    .block_sections
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let chunk_min_y = chunk.section.min_y;
+                let sec_count = sections.len();
+                if sec_count == 0 {
+                    continue;
+                }
+                let sec_min = ((y_min - chunk_min_y) >> 4).max(0) as usize;
+                let sec_max = (((y_max - chunk_min_y) >> 4) as usize).min(sec_count - 1);
+                if sec_min > sec_max {
+                    continue;
+                }
+
+                for (sec_idx, section) in
+                    sections.iter().enumerate().take(sec_max + 1).skip(sec_min)
+                {
+                    if let pumpkin_world::chunk::palette::BlockPalette::Homogeneous(id) = section
+                        && (*id == air_id || BlockState::from_id(*id).is_air())
+                    {
+                        continue;
+                    }
+                    let sec_y_base = chunk_min_y + (sec_idx as i32 * 16);
+                    let sy_start = y_min.max(sec_y_base);
+                    let sy_end = y_max.min(sec_y_base + 15);
+
+                    for y in sy_start..=sy_end {
+                        let rel_y = (y - sec_y_base) as usize;
+                        for x in x_start..=x_end {
+                            let rel_x = (x & 15) as usize;
+                            for z in z_start..=z_end {
+                                let rel_z = (z & 15) as usize;
+                                let state_id = section.get(rel_x, rel_y, rel_z);
+                                if state_id == air_id {
+                                    continue;
+                                }
+                                let pos = BlockPos::new(x, y, z);
+                                if ignored.is_some_and(|(below, slope)| {
+                                    pos == below || slope == Some(pos)
+                                }) {
+                                    continue;
+                                }
+                                let state = BlockState::from_id(state_id);
+                                if state.is_air() {
+                                    continue;
+                                }
+
+                                let block = Block::from_state_id(state.id);
+                                let mut collided = false;
+
+                                if block == &Block::POWDER_SNOW {
+                                    if let Some(shape) =
+                                        crate::block::blocks::powder_snow::collision_shape_for_entity(
+                                            entity, &pos,
+                                        )
+                                    {
+                                        let shape = shape.at_pos(pos);
+                                        if shape.intersects(&bounding_box) {
+                                            collided = true;
+                                            collisions.push(shape);
+                                        }
+                                    }
+                                } else if block == &Block::LAVA || block == &Block::WATER {
+                                    if let Some(shape) = Self::liquid_collision_shape_in_chunk(
+                                        entity,
+                                        &sections,
+                                        chunk_min_y,
+                                        &pos,
+                                        rel_x,
+                                        rel_z,
+                                        state.id,
+                                    ) {
+                                        let shape = shape.at_pos(pos);
+                                        if shape.intersects(&bounding_box) {
+                                            collided = true;
+                                            collisions.push(shape);
+                                        }
+                                    }
+                                } else {
+                                    for shape in state.get_block_collision_shapes_at(&pos) {
+                                        let shape = shape.at_pos(pos);
+                                        if shape.intersects(&bounding_box) {
+                                            collided = true;
+                                            collisions.push(shape);
+                                        }
+                                    }
+                                }
+
+                                if collided {
+                                    positions.push((collisions.len(), pos));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn liquid_collision_shape_in_chunk(
+        entity: &dyn EntityBase,
+        sections: &[pumpkin_world::chunk::palette::BlockPalette],
+        chunk_min_y: i32,
         position: &BlockPos,
+        rel_x: usize,
+        rel_z: usize,
         state_id: BlockStateId,
     ) -> Option<BoundingBox> {
         if pumpkin_data::block_properties::WaterLikeProperties::from_state_id(state_id).level != 0 {
@@ -2864,10 +3217,22 @@ impl World {
         let mob = entity.get_mob()?;
         let shape = mob.liquid_collision_shape()?;
         let fluid = pumpkin_data::fluid::Fluid::from_state_id(state_id)?;
-        (entity.get_entity().is_above_shape(&shape, position)
-            && mob.can_stand_on_fluid(fluid)
-            && !world.get_fluid(&position.up()).matches_type(fluid))
-        .then_some(shape)
+        if !entity.get_entity().is_above_shape(&shape, position) || !mob.can_stand_on_fluid(fluid) {
+            return None;
+        }
+        let up_y = position.0.y + 1 - chunk_min_y;
+        let up_matches = if up_y >= 0 {
+            let up_sec = (up_y as usize) >> 4;
+            sections.get(up_sec).is_some_and(|sec| {
+                let up_id = sec.get(rel_x, (up_y as usize) & 15, rel_z);
+                Fluid::from_state_id(up_id)
+                    .unwrap_or(&Fluid::EMPTY)
+                    .matches_type(fluid)
+            })
+        } else {
+            false
+        };
+        (!up_matches).then_some(shape)
     }
 
     /// Vanilla `findFreePosition`: the point in `allowed_centers` closest to `preferred_center`
@@ -3440,10 +3805,7 @@ impl World {
             Vector3::new(bb.max.x, support_top, bb.max.z),
         );
         let subject_id = subject.get_entity().entity_id;
-        for other in self
-            .entity_index
-            .query(self.entities.load_full(), support_box)
-        {
+        for other in self.entity_index.query(&self.entities, support_box) {
             if other.get_entity().entity_id != subject_id && other.is_collidable(Some(subject)) {
                 let other_bb = other.get_entity().bounding_box.load();
                 if other_bb.max.y <= support_top && other_bb.intersects(&support_box) {
@@ -5222,7 +5584,7 @@ impl World {
     /// Gets a `Player` by an entity id
     pub fn get_player_by_id(&self, id: i32) -> Option<Arc<Player>> {
         self.entity_index
-            .player_by_id(&self.players.load_full(), id)
+            .player_by_id(&self.players, id)
             .inspect(|_| entity_islands::check_reached(id))
     }
 
@@ -5246,14 +5608,11 @@ impl World {
 
     /// Gets an entity by an entity id
     pub fn get_entity_by_id(&self, id: i32) -> Option<Arc<dyn EntityBase>> {
-        if let Some(entity) = self.entity_index.by_id(&self.entities.load_full(), id) {
+        if let Some(entity) = self.entity_index.by_id(&self.entities, id) {
             entity_islands::check_reached(id);
             return Some(entity);
         }
-        if let Some(player) = self
-            .entity_index
-            .player_by_id(&self.players.load_full(), id)
-        {
+        if let Some(player) = self.entity_index.player_by_id(&self.players, id) {
             entity_islands::check_reached(id);
             return Some(player as Arc<dyn EntityBase>);
         }
@@ -5273,20 +5632,37 @@ impl World {
     // Gets all entities at a Box
     pub fn get_all_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index
-            .query(self.entities.load_full(), *aabb)
+            .query(&self.entities, *aabb)
             .chain(
                 self.entity_index
-                    .query_players(self.players.load_full(), *aabb)
+                    .query_players(&self.players, *aabb)
                     .map(|p| p as Arc<dyn EntityBase>),
             )
             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
             .collect()
     }
 
+    /// Zero-allocation variant of [`Self::get_all_at_box`] into a reusable buffer,
+    /// skipping `exclude_id` (used by `LivingEntity::push_entities`).
+    pub fn collect_all_at_box_excluding(
+        &self,
+        aabb: &BoundingBox,
+        exclude_id: i32,
+        out: &mut Vec<Arc<dyn EntityBase>>,
+    ) {
+        self.entity_index.collect_all_in_box_excluding(
+            &self.entities,
+            &self.players,
+            *aabb,
+            exclude_id,
+            out,
+        );
+    }
+
     // Gets all non Player entities at a Box
     pub fn get_entities_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index
-            .query(self.entities.load_full(), *aabb)
+            .query(&self.entities, *aabb)
             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
             .collect()
     }
@@ -5298,7 +5674,7 @@ impl World {
         matches: impl Fn(&'static EntityType) -> bool,
     ) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index
-            .query_types(self.entities.load_full(), *aabb, matches)
+            .query_types(&self.entities, *aabb, matches)
             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
             .collect()
     }
@@ -5306,7 +5682,7 @@ impl World {
     // Gets all Player entities at a Box
     pub fn get_players_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<Player>> {
         self.entity_index
-            .query_players(self.players.load_full(), *aabb)
+            .query_players(&self.players, *aabb)
             .inspect(|player| entity_islands::check_reached(player.entity_id()))
             .collect()
     }
@@ -5325,7 +5701,7 @@ impl World {
     /// An `Option<Arc<Player>>` containing the player if found, or `None` if not.
     pub fn get_player_by_uuid(&self, id: uuid::Uuid) -> Option<Arc<Player>> {
         self.entity_index
-            .player_by_uuid(&self.players.load_full(), id)
+            .player_by_uuid(&self.players, id)
             .inspect(|player| entity_islands::check_reached(player.entity_id()))
     }
 
@@ -5343,7 +5719,7 @@ impl World {
     /// An `Option<Arc<dyn EntityBase>>` containing the player if found, or `None` if not.
     pub fn get_entity_by_uuid(&self, id: uuid::Uuid) -> Option<Arc<dyn EntityBase>> {
         self.entity_index
-            .by_uuid(&self.entities.load_full(), id)
+            .by_uuid(&self.entities, id)
             .inspect(|entity| entity_islands::check_reached(entity.get_entity().entity_id))
     }
 
@@ -5502,10 +5878,7 @@ impl World {
         if list.len() >= max_list_capacity {
             return;
         }
-        for player in self
-            .entity_index
-            .query_players(self.players.load_full(), bounding_box)
-        {
+        for player in self.entity_index.query_players(&self.players, bounding_box) {
             if predicate(player.as_ref()) {
                 entity_islands::check_reached(player.entity_id());
                 list.push(player);
@@ -5514,10 +5887,7 @@ impl World {
                 }
             }
         }
-        for entity in self
-            .entity_index
-            .query(self.entities.load_full(), bounding_box)
-        {
+        for entity in self.entity_index.query(&self.entities, bounding_box) {
             if predicate(entity.as_ref()) {
                 entity_islands::check_reached(entity.get_entity().entity_id);
                 list.push(entity);
@@ -5582,11 +5952,10 @@ impl World {
     ///
     /// * `player`: An `Arc<Player>` reference to the player object.
     pub fn add_player(&self, player: &Arc<Player>) -> Result<(), String> {
-        self.players.rcu(|current_list| {
-            let mut new_list = (**current_list).clone();
-            new_list.push(player.clone());
-            new_list
-        });
+        if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
+            self.bedrock_player_count.fetch_add(1, Ordering::Relaxed);
+        }
+        self.entity_index.insert_player(&self.players, player);
         // Entity tracking starts in the spawn path, after the tab list reached viewers.
         if matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_)) {
             Self::with_player_list_entry(player, |java, bedrock| {
@@ -5726,20 +6095,13 @@ impl World {
         player: &Arc<Player>,
         fire_event: bool,
     ) -> Option<Arc<Player>> {
-        let mut removed_player: Option<Arc<Player>> = None;
-
-        self.players.rcu(|current_list| {
-            let mut new_list = (**current_list).clone();
-            // Find the player before we filter them out
-            let pos = new_list
-                .iter()
-                .position(|p| p.gameprofile.id == player.gameprofile.id);
-            if let Some(pos) = pos {
-                removed_player = Some(new_list.remove(pos));
-            }
-            new_list
-        });
+        let removed_player = self
+            .entity_index
+            .remove_player(&self.players, player.gameprofile.id);
         if let Some(ref player) = removed_player {
+            if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
+                self.bedrock_player_count.fetch_sub(1, Ordering::Relaxed);
+            }
             self.entity_tracker
                 .remove_entity(player.as_ref() as &dyn EntityBase, self);
             let uuid = player.gameprofile.id;
@@ -5796,14 +6158,14 @@ impl World {
     #[expect(clippy::needless_pass_by_value)]
     pub fn spawn_entity_non_save(&self, entity: Arc<dyn EntityBase>) {
         let _base_entity = entity.get_entity();
+        if entity.is_potentially_collidable() {
+            self.collidable_entity_count.fetch_add(1, Ordering::Relaxed);
+        }
         self.entity_tracker.add_entity(&entity, self);
         self.spawn_state.load().add_entity(self, entity.as_ref());
 
-        self.entities.rcu(|current_entities| {
-            let mut new_entities = (**current_entities).clone();
-            new_entities.push(entity.clone());
-            new_entities
-        });
+        self.entity_index
+            .insert_entity(&self.entities, entity.clone());
         self.record_tick_spawn(entity.get_entity().entity_id);
         self.add_pending_riders(&entity);
     }
@@ -5835,15 +6197,7 @@ impl World {
             .enumerate()
             .map(|(rank, (_, entity_id))| (*entity_id, rank))
             .collect();
-        self.entities.rcu(|current_entities| {
-            let (mut spawned, mut kept): (Vec<_>, Vec<_>) = current_entities
-                .iter()
-                .cloned()
-                .partition(|entity| rank.contains_key(&entity.get_entity().entity_id));
-            spawned.sort_by_key(|entity| rank[&entity.get_entity().entity_id]);
-            kept.append(&mut spawned);
-            kept
-        });
+        self.entity_index.reorder_tick_spawns(&self.entities, &rank);
     }
 
     /// Adds the riders a mob queued while being finalized (vanilla `addFreshEntityWithPassengers`).
@@ -5944,15 +6298,11 @@ impl World {
         let Some(pending_guard) =
             self.entity_index
                 .try_claim_entity_uuid(base_entity.entity_uuid, || {
-                    self.entities
-                        .load()
-                        .iter()
-                        .any(|e| e.get_entity().entity_uuid == base_entity.entity_uuid)
-                        || self
-                            .players
-                            .load()
-                            .iter()
-                            .any(|p| p.get_entity().entity_uuid == base_entity.entity_uuid)
+                    self.entity_index.contains_uuid(
+                        &self.entities,
+                        &self.players,
+                        base_entity.entity_uuid,
+                    )
                 })
         else {
             return false;
@@ -5961,13 +6311,13 @@ impl World {
         // The entity stays live-only: it is written to its chunk's saved data on
         // unload (see `save_entities_by_chunk`), never at spawn, so it can't be both live and
         // serialized at once (which would double it on the next reload).
+        if entity.is_potentially_collidable() {
+            self.collidable_entity_count.fetch_add(1, Ordering::Relaxed);
+        }
         self.spawn_state.load().add_entity(self, entity.as_ref());
         self.entity_tracker.add_entity(&entity, self);
-        self.entities.rcu(|current_entities| {
-            let mut new_entities = (**current_entities).clone();
-            new_entities.push(entity.clone());
-            new_entities
-        });
+        self.entity_index
+            .insert_entity(&self.entities, entity.clone());
         drop(pending_guard);
         self.record_tick_spawn(base_entity.entity_id);
         self.add_pending_riders(&entity);
@@ -6007,13 +6357,13 @@ impl World {
             base_entity.remove_passenger(passenger.get_entity().entity_id);
         }
 
+        if entity.is_potentially_collidable() {
+            self.collidable_entity_count.fetch_sub(1, Ordering::Relaxed);
+        }
         self.spawn_state.load().remove_entity(self, entity);
         self.entity_tracker.remove_entity(entity, self);
-        self.entities.rcu(|current_entities| {
-            let mut new_entities = (**current_entities).clone();
-            new_entities.retain(|e| e.get_entity().entity_id != base_entity.entity_id);
-            new_entities
-        });
+        self.entity_index
+            .remove_entity(&self.entities, base_entity.entity_id);
         if let Some(mob) = entity.get_mob() {
             mob.get_mob_entity().finish_removal(mob);
         }
@@ -6032,22 +6382,11 @@ impl World {
         if chunks_set.is_empty() {
             return;
         }
-        let mut entities_to_remove = Vec::new();
-
-        self.entities.rcu(|current_entities| {
-            entities_to_remove.clear();
-            let mut new_entities = (**current_entities).clone();
-            new_entities.retain(|entity| {
-                let pos = saved_chunk_pos(entity.as_ref());
-                if chunks_set.contains(&pos) {
-                    entities_to_remove.push(entity.clone());
-                    false
-                } else {
-                    true
-                }
+        let entities_to_remove = self
+            .entity_index
+            .remove_entities_matching(&self.entities, |entity| {
+                chunks_set.contains(&saved_chunk_pos(entity.as_ref()))
             });
-            new_entities
-        });
 
         self.save_entities_by_chunk(&entities_to_remove, chunks_set.iter().copied(), true)
             .await;
@@ -6060,6 +6399,9 @@ impl World {
                 .is_ok()
             {
                 base.removed.store(true, Ordering::Release);
+            }
+            if entity.is_potentially_collidable() {
+                self.collidable_entity_count.fetch_sub(1, Ordering::Relaxed);
             }
             self.entity_tracker.remove_entity(entity.as_ref(), self);
             self.spawn_state.load().remove_entity(self, entity.as_ref());
@@ -6137,6 +6479,8 @@ impl World {
         block_state_id: BlockStateId,
         flags: BlockFlags,
     ) -> BlockStateId {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::BlockSetState);
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::BlockStateSets);
         if !self.is_in_build_limit(*position) {
             return Block::AIR.default_state.id;
         }
@@ -7334,6 +7678,8 @@ impl World {
         source_block: &Block,
         include_fluid: bool,
     ) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::BlockNeighborUpdate);
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::BlockNeighborUpdates);
         let (block, fluid) = if include_fluid {
             let (block, fluid) = self.get_block_and_fluid(position);
             (block, Some(fluid))
@@ -7759,12 +8105,14 @@ impl World {
             self.add_block_entity_nbt(block_pos, &full_nbt);
         }
 
+        self.invalidate_encoded_chunk_at(block_pos);
         self.level.read_chunk_sync(&chunk_pos, |chunk| {
             chunk.mark_dirty(true);
         });
     }
 
     pub fn add_block_entity_nbt(&self, block_pos: BlockPos, nbt: &NbtCompound) {
+        self.invalidate_encoded_chunk_at(block_pos);
         if self
             .level
             .read_chunk_sync(&block_pos.chunk_position(), |chunk| {
@@ -7807,6 +8155,7 @@ impl World {
                     chunk_block_entities.remove(block_pos).is_some()
                 });
         if removed || removed_pending {
+            self.invalidate_encoded_chunk_at(*block_pos);
             self.custom_block_entity_data.remove(block_pos);
             // Drop the chunk's map once its last block entity is gone.
             self.block_entities
@@ -8119,7 +8468,7 @@ impl World {
 
         let mut hits = Vec::new();
 
-        for entity in self.entity_index.query(self.entities.load_full(), ray_box) {
+        for entity in self.entity_index.query(&self.entities, ray_box) {
             let bb = entity.get_entity().bounding_box.load();
             if let Some((t, _, hit_pos)) =
                 Self::intersects_aabb_with_hit(start, end, bb.min, bb.max)
@@ -8129,10 +8478,7 @@ impl World {
             }
         }
 
-        for player in self
-            .entity_index
-            .query_players(self.players.load_full(), ray_box)
-        {
+        for player in self.entity_index.query_players(&self.players, ray_box) {
             let bb = player.get_entity().bounding_box.load();
             if let Some((t, _, hit_pos)) =
                 Self::intersects_aabb_with_hit(start, end, bb.min, bb.max)

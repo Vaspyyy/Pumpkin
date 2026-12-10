@@ -1,0 +1,34 @@
+[package]
+name = "pumpkin-prof-suite"
+version.workspace = true
+description = "Comprehensive full-stack profiler benchmark and stress-test suite for Pumpkin."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aes.workspace = true
+bytes.workspace = true
+cfb8.workspace = true
+crossbeam.workspace = true
+flate2.workspace = true
+pumpkin-config.workspace = true
+pumpkin-core.workspace = true
+pumpkin-data = { workspace = true, features = ["default"] }
+pumpkin-nbt.workspace = true
+pumpkin-profiler.workspace = true
+pumpkin-protocol = { workspace = true, features = ["default"] }
+pumpkin-util.workspace = true
+pumpkin-world.workspace = true
+rayon.workspace = true
+rustls.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-util.workspace = true
+uuid.workspace = true
+zrip.workspace = true
+
+[lints]
+workspace = true

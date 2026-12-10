@@ -3,11 +3,13 @@
 //! This module provides a lazy-loading cache for structure templates that are
 //! embedded in the binary at compile time using `include_bytes!`.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
 
 use super::{StructureTemplate, structure_template::TemplateError};
+
+type CachedTemplateSlot = Arc<OnceLock<Option<Arc<StructureTemplate>>>>;
 
 /// Vanilla's implicit namespace.
 const DEFAULT_NAMESPACE: &str = "minecraft";
@@ -30,7 +32,7 @@ fn canonicalize(name: &str) -> String {
 /// share a single entry.
 /// The cache is thread-safe and can be accessed from multiple threads.
 pub struct TemplateCache {
-    cache: DashMap<String, Arc<StructureTemplate>>,
+    cache: DashMap<String, CachedTemplateSlot>,
     dynamic_templates: DashMap<String, Arc<[u8]>>,
 }
 
@@ -100,27 +102,63 @@ impl TemplateCache {
     ///
     /// Returns an error if the template doesn't exist or fails to parse.
     pub fn get_or_error(&self, name: &str) -> Result<Arc<StructureTemplate>, TemplateError> {
+        if name.contains(':')
+            && let Some(slot) = self.cache.get(name)
+            && let Some(cached) = slot.get()
+        {
+            return cached
+                .clone()
+                .ok_or(TemplateError::MissingField("template file not found"));
+        }
         let key = canonicalize(name);
 
-        // Check cache first
-        if let Some(template) = self.cache.get(&key) {
-            return Ok(Arc::clone(&template));
+        let slot = self.cache.get(&key).map_or_else(
+            || {
+                Arc::clone(
+                    self.cache
+                        .entry(key.clone())
+                        .or_insert_with(|| Arc::new(OnceLock::new()))
+                        .value(),
+                )
+            },
+            |existing| Arc::clone(&existing),
+        );
+
+        let mut parse_err = None;
+        let stored = slot.get_or_init(|| {
+            let result = self.dynamic_templates.get(&key).map_or_else(
+                || {
+                    pumpkin_data::structure_template::get_structure_template(&key).map_or_else(
+                        || Ok(None),
+                        |static_template| {
+                            StructureTemplate::from_static(static_template).map(|mut template| {
+                                template.name = Some(key.clone());
+                                Some(Arc::new(template))
+                            })
+                        },
+                    )
+                },
+                |bytes| {
+                    StructureTemplate::from_nbt_bytes(&bytes).map(|mut template| {
+                        template.name = Some(key.clone());
+                        Some(Arc::new(template))
+                    })
+                },
+            );
+            match result {
+                Ok(val) => val,
+                Err(err) => {
+                    parse_err = Some(err);
+                    None
+                }
+            }
+        });
+        if let Some(err) = parse_err {
+            return Err(err);
         }
-
-        let mut template = if let Some(bytes) = self.dynamic_templates.get(&key) {
-            StructureTemplate::from_nbt_bytes(&bytes)?
-        } else if let Some(static_template) =
-            pumpkin_data::structure_template::get_structure_template(&key)
-        {
-            StructureTemplate::from_static(static_template)?
-        } else {
-            return Err(TemplateError::MissingField("template file not found"));
-        };
-        template.name = Some(key.clone());
-
-        let arc = Arc::new(template);
-        self.cache.insert(key, Arc::clone(&arc));
-        Ok(arc)
+        stored
+            .clone()
+            .ok_or(TemplateError::MissingField("template file not found"))
     }
 
     /// Preloads a list of templates into the cache.

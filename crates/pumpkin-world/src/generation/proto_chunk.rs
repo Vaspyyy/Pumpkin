@@ -1,5 +1,58 @@
 use crate::generation::structure::placement::GlobalStructureCache;
+use std::cell::RefCell;
 use std::sync::{Arc, LazyLock, Mutex};
+
+const MAX_POOLED_BLOCK_MAPS: usize = 8;
+
+thread_local! {
+    static FLAT_BLOCK_MAP_POOL: RefCell<Vec<Vec<BlockStateId>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn acquire_flat_block_map() -> Vec<BlockStateId> {
+    FLAT_BLOCK_MAP_POOL.with(|pool| pool.borrow_mut().pop().unwrap_or_default())
+}
+
+/// Wrapper around `Vec<BlockStateId>` that returns allocated buffers to a
+/// thread-local pool on drop without requiring `ProtoChunk` itself to implement `Drop`.
+#[derive(Default)]
+pub(crate) struct PooledFlatBlockMap(Vec<BlockStateId>);
+
+impl PooledFlatBlockMap {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl std::ops::Deref for PooledFlatBlockMap {
+    type Target = Vec<BlockStateId>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PooledFlatBlockMap {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledFlatBlockMap {
+    fn drop(&mut self) {
+        let mut map = std::mem::take(&mut self.0);
+        if map.capacity() >= BlockPalette::VOLUME {
+            map.clear();
+            FLAT_BLOCK_MAP_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < MAX_POOLED_BLOCK_MAPS {
+                    pool.push(map);
+                }
+            });
+        }
+    }
+}
 
 use pumpkin_data::block_properties::is_air;
 use pumpkin_data::chunk::DoublePerlinNoiseParameters;
@@ -23,7 +76,7 @@ use super::{
     GlobalRandomConfig, biome_coords,
     blender::{Blender, BlenderImpl},
     feature::placed_features::PLACED_FEATURES,
-    feature_order::select_features,
+    feature_order::for_each_selected_feature,
     noise::router::{
         multi_noise_sampler::MultiNoiseSampler, proto_noise_router::DoublePerlinNoiseBuilder,
         surface_height_sampler::SurfaceHeightEstimateSampler,
@@ -31,7 +84,8 @@ use super::{
     positions::chunk_pos::{start_block_x, start_block_z},
     section_coords,
     surface::{
-        MaterialRuleContext, VeinContext, estimate_surface_height, terrain::SurfaceTerrainBuilder,
+        MaterialRuleContext, VeinContext, collect_prebaked_surface_samplers,
+        estimate_surface_height, terrain::SurfaceTerrainBuilder, test_vertical_gradient_resolved,
     },
 };
 use crate::biome::BiomeSupplier;
@@ -47,14 +101,14 @@ use crate::generation::noise::router::{
     density_volume::{DensityBuffer, DensityVolume},
     surface_height_sampler::SurfaceHeightSamplerBuilderOptions,
 };
-use crate::generation::noise::{CHUNK_DIM, ChunkNoiseGenerator, LAVA_BLOCK, WATER_BLOCK};
+use crate::generation::noise::{CHUNK_DIM, ChunkNoiseGenerator};
 use crate::generation::section_coords::section_to_block;
 use crate::generation::structure::lazily_generate_structure;
 use crate::generation::structure::placement::should_generate_structure;
 use crate::generation::structure::structures::{
     StructureGeneratorContext, StructureInstance, StructurePiecesCollector, create_chunk_random,
 };
-use crate::generation::surface::rule::try_apply_material_rule;
+use crate::generation::surface::rule::CompiledSurfaceRule;
 use crate::{
     chunk::CHUNK_AREA,
     generation::{biome, positions::chunk_pos},
@@ -141,7 +195,10 @@ pub struct ProtoChunk {
     pub z: i32,
     pub default_block: &'static BlockState,
     biome_mixer_seed: i64,
-    pub(crate) flat_block_map: Vec<BlockStateId>,
+    pub(crate) flat_block_map: PooledFlatBlockMap,
+    /// Conservative bitmask of sections (`0..63`, plus bit 63 as overflow sentinel for `>= 63`)
+    /// that have had at least one light-emitting block written during worldgen.
+    pub(crate) emissive_sections_mask: u64,
     pub flat_biome_map: Box<[u8]>,
     pub flat_surface_height_map: [i16; CHUNK_AREA],
     pub flat_ocean_floor_height_map: [i16; CHUNK_AREA],
@@ -172,11 +229,22 @@ pub struct TerrainCache {
     pub terrain_builder: SurfaceTerrainBuilder,
     pub surface_noise: DoublePerlinNoiseSampler,
     pub secondary_noise: DoublePerlinNoiseSampler,
+    pub noise_threshold_samplers: Vec<(usize, DoublePerlinNoiseSampler)>,
+    pub vertical_gradient_splitters: Vec<((u64, u64), XoroshiroSplitter)>,
+    pub legacy_root_seed: i64,
 }
 
 impl TerrainCache {
     #[must_use]
     pub fn from_random(random_config: &GlobalRandomConfig) -> Self {
+        Self::from_random_and_rule(random_config, &pumpkin_data::material_rule::OVERWORLD)
+    }
+
+    #[must_use]
+    pub fn from_random_and_rule(
+        random_config: &GlobalRandomConfig,
+        surface_rule: &'static pumpkin_data::material_rule::MaterialRule,
+    ) -> Self {
         let random = &random_config.base_random_deriver;
         let terrain_builder = SurfaceTerrainBuilder::new(random);
         let surface_noise = DoublePerlinNoiseBuilder::get_noise_sampler(
@@ -191,10 +259,27 @@ impl TerrainCache {
             random_config.seed,
             &DoublePerlinNoiseParameters::SURFACE_SECONDARY,
         );
+        let mut noise_threshold_samplers = Vec::new();
+        let mut vertical_gradient_splitters = Vec::new();
+        collect_prebaked_surface_samplers(
+            surface_rule,
+            random,
+            random_config.legacy_random_source,
+            random_config.seed,
+            &mut noise_threshold_samplers,
+            &mut vertical_gradient_splitters,
+        );
+        let legacy_root_seed = {
+            let mut root = LegacyRand::from_seed(random_config.seed);
+            root.next_i64()
+        };
         Self {
             terrain_builder,
             surface_noise,
             secondary_noise,
+            noise_threshold_samplers,
+            vertical_gradient_splitters,
+            legacy_root_seed,
         }
     }
 }
@@ -250,7 +335,8 @@ impl ProtoChunk {
             z,
             default_block,
             biome_mixer_seed,
-            flat_block_map: Vec::new(),
+            flat_block_map: PooledFlatBlockMap::new(),
+            emissive_sections_mask: 0,
             flat_biome_map: vec![
                 Biome::PLAINS.id;
                 biome_coords::from_block(CHUNK_DIM as i32) as usize
@@ -359,6 +445,9 @@ impl ProtoChunk {
                                     proto_chunk.reserve_block_section(local_y);
                                 }
                                 proto_chunk.flat_block_map[index] = block_state_id;
+                                if crate::lighting::props::luminance(block_state_id) != 0 {
+                                    proto_chunk.mark_emissive_section((local_y as usize) >> 4);
+                                }
                             }
                         }
                     }
@@ -787,10 +876,26 @@ impl ProtoChunk {
     #[inline(never)]
     fn reserve_block_section(&mut self, local_y: i32) {
         let section_end = ((local_y as usize >> 4) + 1) * BlockPalette::VOLUME;
+        if self.flat_block_map.capacity() == 0 {
+            self.flat_block_map.0 = acquire_flat_block_map();
+            self.flat_block_map.clear();
+        }
         if section_end > self.flat_block_map.len() {
-            self.flat_block_map
-                .reserve_exact(section_end - self.flat_block_map.len());
+            if section_end > self.flat_block_map.capacity() {
+                let min_cap = section_end.max(12 * BlockPalette::VOLUME);
+                let current_len = self.flat_block_map.len();
+                self.flat_block_map.reserve(min_cap - current_len);
+            }
             self.flat_block_map.resize(section_end, BlockStateId::AIR);
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn mark_emissive_section(&mut self, sec: usize) {
+        if sec < 63 {
+            self.emissive_sections_mask |= 1u64 << sec;
+        } else {
+            self.emissive_sections_mask |= 1u64 << 63;
         }
     }
 
@@ -813,6 +918,9 @@ impl ProtoChunk {
             return;
         }
         self.flat_block_map[index] = block_state.id;
+        if block_state.luminance != 0 {
+            self.mark_emissive_section((local_y as usize) >> 4);
+        }
 
         let hm_index = Self::local_position_to_height_map_index(local_x, local_z);
         self.update_height_map_column(hm_index, local_x, local_y, local_z, y as i16, block_state);
@@ -999,10 +1107,10 @@ impl ProtoChunk {
             generation_shape.max_y() as i32,
             generation_shape.vertical_cell_block_count() as usize,
         );
-        let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::generate_with_cache(
+        let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::generate_shared(
             &generator.base_router.surface_estimator,
             &surface_config,
-            std::mem::take(&mut self.surface_height_cache),
+            &generator.surface_height_cache,
         );
         self.populate_noise(
             generator,
@@ -1010,7 +1118,6 @@ impl ProtoChunk {
             &generator.random_config.ore_random_deriver,
             &mut surface_height_estimate_sampler,
         );
-        self.surface_height_cache = surface_height_estimate_sampler.into_cache();
         self.aquifer_sampler = noise_sampler.into_aquifer();
 
         self.stage = StagedChunkEnum::Noise;
@@ -1028,10 +1135,10 @@ impl ProtoChunk {
             generation_shape.max_y() as i32,
             generation_shape.vertical_cell_block_count() as usize,
         );
-        let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::generate_with_cache(
+        let mut surface_height_estimate_sampler = SurfaceHeightEstimateSampler::generate_shared(
             &generator.base_router.surface_estimator,
             &surface_config,
-            std::mem::take(&mut self.surface_height_cache),
+            &generator.surface_height_cache,
         );
 
         self.build_surface(
@@ -1039,7 +1146,6 @@ impl ProtoChunk {
             surface_biomes,
             &mut surface_height_estimate_sampler,
         );
-        self.surface_height_cache = surface_height_estimate_sampler.into_cache();
         self.stage = StagedChunkEnum::Surface;
     }
 
@@ -1118,6 +1224,7 @@ impl ProtoChunk {
         }
     }
 
+    #[expect(clippy::too_many_lines)]
     pub fn populate_noise(
         &mut self,
         generator: &super::generator::VanillaGenerator,
@@ -1126,29 +1233,130 @@ impl ProtoChunk {
         surface_height_estimate_sampler: &mut SurfaceHeightEstimateSampler,
     ) {
         let volume = *noise_sampler.volume();
-        let densities = noise_sampler.sample_density();
+        let densities = {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenNoiseRouter);
+            noise_sampler.sample_density()
+        };
 
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkGenNoiseAquifer);
+        let ore_veins = noise_sampler.ore_veins_enabled();
+        let air_skip_above_y = noise_sampler.air_skip_above_y(surface_height_estimate_sampler);
+
+        let default_block = generator.default_block;
+        let default_state_id = default_block.id;
+        let default_is_not_air = !default_block.is_air();
+        let default_block_id = BlockId::from_state_id(default_state_id);
+        let default_is_ocean =
+            default_is_not_air && blocks_movement(default_block, default_block_id);
+        let default_is_mb = default_is_ocean || default_block.is_liquid();
+        let default_is_mb_no_leaves =
+            default_is_mb && !default_block_id.has_tag(tag::Block::MINECRAFT_LEAVES);
+
+        let bottom_y = self.bottom_y() as i32;
+        let chunk_height = self.height() as i32;
+
+        // Pre-size `flat_block_map` up to the highest section that has any solid block or fluid.
+        // We walk strictly top-down per column, so any out-of-bounds write reserves once per section.
         for z in 0..volume.size_z {
             let block_z = volume.block_z(z);
+            let local_z = block_z & 15;
             for x in 0..volume.size_x {
                 let block_x = volume.block_x(x);
+                let local_x = block_x & 15;
+                let hm_index = Self::local_position_to_height_map_index(local_x, local_z);
+                let mut hm_surface = self.flat_surface_height_map[hm_index];
+                let mut hm_ocean = self.flat_ocean_floor_height_map[hm_index];
+                let mut hm_mb = self.flat_motion_blocking_height_map[hm_index];
+                let mut hm_mb_no_leaves = self.flat_motion_blocking_no_leaves_height_map[hm_index];
+                let mut hm_done = false;
+                let col_base = (x + z * volume.size_x) * volume.size_y;
+
                 for y in (0..volume.size_y).rev() {
                     let block_y = volume.block_y(y);
-                    let index = volume.index_unchecked(x, y, z);
-                    let block_state = noise_sampler
-                        .sample_block_state(
-                            ore_random_deriver,
-                            &Vector3::new(block_x, block_y, block_z),
-                            densities.density[index],
-                            densities.vein_sample(index).as_ref(),
-                            surface_height_estimate_sampler,
-                        )
-                        .unwrap_or(generator.default_block);
+                    let density = densities.density[col_base + y];
+                    let block_state = if !ore_veins && density > 0.0 {
+                        default_block
+                    } else if let Some(skip_y) = air_skip_above_y
+                        && density <= 0.0
+                        && block_y > skip_y
+                    {
+                        continue;
+                    } else {
+                        noise_sampler
+                            .sample_block_state(
+                                ore_random_deriver,
+                                &Vector3::new(block_x, block_y, block_z),
+                                density,
+                                densities.vein_sample(col_base + y).as_ref(),
+                                surface_height_estimate_sampler,
+                            )
+                            .unwrap_or(default_block)
+                    };
+
                     // Noise is the first stage to place blocks, so air is already there.
-                    if block_state.id != BlockStateId::AIR {
-                        self.set_block_state(block_x, block_y, block_z, block_state);
+                    let state_id = block_state.id;
+                    if state_id == BlockStateId::AIR {
+                        continue;
+                    }
+
+                    let local_y = block_y - bottom_y;
+                    if local_y < 0 || local_y >= chunk_height {
+                        continue;
+                    }
+                    let flat_index = Self::local_pos_to_block_index(local_x, local_y, local_z);
+                    if flat_index >= self.flat_block_map.len() {
+                        self.reserve_block_section(local_y);
+                    }
+                    self.flat_block_map[flat_index] = state_id;
+                    if block_state.luminance != 0 {
+                        self.mark_emissive_section((local_y as usize) >> 4);
+                    }
+
+                    if !hm_done {
+                        let y_i16 = block_y as i16;
+                        if state_id == default_state_id {
+                            if default_is_not_air && y_i16 > hm_surface {
+                                hm_surface = y_i16;
+                            }
+                            if default_is_ocean && y_i16 > hm_ocean {
+                                hm_ocean = y_i16;
+                            }
+                            if default_is_mb && y_i16 > hm_mb {
+                                hm_mb = y_i16;
+                            }
+                            if default_is_mb_no_leaves && y_i16 > hm_mb_no_leaves {
+                                hm_mb_no_leaves = y_i16;
+                            }
+                        } else if !block_state.is_air() {
+                            if y_i16 > hm_surface {
+                                hm_surface = y_i16;
+                            }
+                            let bid = BlockId::from_state_id(state_id);
+                            let is_ocean = blocks_movement(block_state, bid);
+                            let is_mb = is_ocean || block_state.is_liquid();
+                            if is_ocean && y_i16 > hm_ocean {
+                                hm_ocean = y_i16;
+                            }
+                            if is_mb && y_i16 > hm_mb {
+                                hm_mb = y_i16;
+                            }
+                            if is_mb
+                                && !bid.has_tag(tag::Block::MINECRAFT_LEAVES)
+                                && y_i16 > hm_mb_no_leaves
+                            {
+                                hm_mb_no_leaves = y_i16;
+                            }
+                        }
+                        if hm_ocean >= y_i16 && hm_mb_no_leaves >= y_i16 {
+                            hm_done = true;
+                        }
                     }
                 }
+
+                self.flat_surface_height_map[hm_index] = hm_surface;
+                self.flat_ocean_floor_height_map[hm_index] = hm_ocean;
+                self.flat_motion_blocking_height_map[hm_index] = hm_mb;
+                self.flat_motion_blocking_no_leaves_height_map[hm_index] = hm_mb_no_leaves;
             }
         }
     }
@@ -1255,148 +1463,368 @@ impl ProtoChunk {
             &terrain_cache.surface_noise,
             &terrain_cache.secondary_noise,
             settings.sea_level,
+        )
+        .with_prebaked(
+            &terrain_cache.noise_threshold_samplers,
+            &terrain_cache.vertical_gradient_splitters,
+            terrain_cache.legacy_root_seed,
         );
         context.surface_biomes = Some(surface_biomes);
-        let mut vein_context = settings.ore_veins_enabled.then(|| {
+        let mut vein_context = if settings.ore_veins_enabled {
             let chunk_min_y = i32::from(min_y);
             let chunk_max_y = chunk_min_y + i32::from(self.height());
             let vein_min_y = (-60).max(chunk_min_y);
             let vein_max_y = 52.min(chunk_max_y);
             let vein_height = (vein_max_y - vein_min_y).max(0) as usize;
-            let volume =
-                DensityVolume::with_block_step(16, vein_height, 16, start_x, vein_min_y, start_z);
-            let mut router = ChunkVeinRouter::generate(&generator.base_router.vein);
-            let mut vein_toggle = DensityBuffer::acquire(&volume);
-            router.vein_toggle_volume(&mut vein_toggle, &volume);
-            VeinContext {
-                volume,
-                vein_toggle,
-                vein_ridged: None,
-                router,
-                ore_random_deriver: &random_config.ore_random_deriver,
+            if vein_height == 0 {
+                None
+            } else {
+                let volume = DensityVolume::with_block_step(
+                    16,
+                    vein_height,
+                    16,
+                    start_x,
+                    vein_min_y,
+                    start_z,
+                );
+                let mut router = ChunkVeinRouter::generate(&generator.base_router.vein);
+                // Because trilinear interpolation stays within the convex hull of its
+                // cell corners, check the coarse cell corners first; on ~85% of chunks
+                // where |toggle| < 0.4 everywhere, skip all 28,672 interpolations.
+                let (has_iron, has_copper) =
+                    if let Some((cell_xz, cell_y)) = router.vein_toggle_cell_size() {
+                        let min_cell_x = volume.min_block_x.div_euclid(cell_xz);
+                        let min_cell_y = volume.min_block_y.div_euclid(cell_y);
+                        let min_cell_z = volume.min_block_z.div_euclid(cell_xz);
+                        let max_block_x = volume.max_block_x();
+                        let max_block_y = volume.max_block_y();
+                        let max_block_z = volume.max_block_z();
+                        let count = |min_cell: i32, max_block: i32, cell: i32| {
+                            let c = (max_block.div_euclid(cell) - min_cell + 1) as usize;
+                            if max_block.rem_euclid(cell) == 0 {
+                                c
+                            } else {
+                                c + 1
+                            }
+                        };
+                        let coarse_vol = DensityVolume::new(
+                            count(min_cell_x, max_block_x, cell_xz),
+                            count(min_cell_y, max_block_y, cell_y),
+                            count(min_cell_z, max_block_z, cell_xz),
+                            min_cell_x * cell_xz,
+                            min_cell_y * cell_y,
+                            min_cell_z * cell_xz,
+                            cell_xz,
+                            cell_y,
+                            cell_xz,
+                        );
+                        let mut coarse = DensityBuffer::acquire(&coarse_vol);
+                        router.vein_toggle_volume(&mut coarse, &coarse_vol);
+                        let mut iron = false;
+                        let mut copper = false;
+                        for &v in coarse.iter() {
+                            if v <= -0.4 {
+                                iron = true;
+                            } else if v >= 0.4 {
+                                copper = true;
+                            }
+                            if iron && copper {
+                                break;
+                            }
+                        }
+                        (iron, copper)
+                    } else {
+                        (true, true)
+                    };
+                (has_iron || has_copper).then(|| {
+                    let mut vein_toggle = DensityBuffer::acquire(&volume);
+                    router.vein_toggle_volume(&mut vein_toggle, &volume);
+                    VeinContext {
+                        volume,
+                        vein_toggle,
+                        vein_ridged: None,
+                        router,
+                        ore_random_deriver: &random_config.ore_random_deriver,
+                        has_iron,
+                        has_copper,
+                    }
+                })
             }
-        });
+        } else {
+            None
+        };
+        let has_iron_vein = vein_context.as_ref().is_some_and(|v| v.has_iron);
+        let has_copper_vein = vein_context.as_ref().is_some_and(|v| v.has_copper);
         context.vein_context = vein_context.as_mut();
         let has_eroded_badlands = surface_biomes.contains_biome(Biome::ERODED_BADLANDS.id);
         let has_frozen_ocean = surface_biomes.contains_biome(Biome::FROZEN_OCEAN.id)
             || surface_biomes.contains_biome(Biome::DEEP_FROZEN_OCEAN.id);
         let check_column_biome = has_eroded_badlands || has_frozen_ocean;
 
-        for local_x in 0..16 {
-            for local_z in 0..16 {
-                let x = start_x + local_x;
-                let z = start_z + local_z;
+        let min_y_i32 = i32::from(min_y);
+        let chunk_height = i32::from(self.height());
 
-                let top_block = self.top_block_height_exclusive(local_x, local_z);
+        CompiledSurfaceRule::with_compiled(
+            generator.surface_rule,
+            surface_biomes,
+            self.generation_bottom_y(),
+            self.generation_height(),
+            has_iron_vein,
+            has_copper_vein,
+            &terrain_cache.noise_threshold_samplers,
+            &terrain_cache.vertical_gradient_splitters,
+            |compiled_rule| {
+                for local_x in 0..16 {
+                    for local_z in 0..16 {
+                        let x = start_x + local_x;
+                        let z = start_z + local_z;
 
-                let biome_y = if settings.legacy_random_source {
-                    0
-                } else {
-                    top_block
-                };
+                        let top_block = self.top_block_height_exclusive(local_x, local_z);
 
-                let this_biome = check_column_biome.then(|| {
-                    let Some(id) = self.get_terrain_gen_biome_id_from_neighborhood(
-                        surface_biomes,
-                        x,
-                        biome_y,
-                        z,
-                    ) else {
-                        panic!("surface biome neighborhood must cover fuzzy biome lookup");
-                    };
-                    if id == Biome::ERODED_BADLANDS {
-                        terrain_cache
-                            .terrain_builder
-                            .place_badlands_pillar(self, x, z, top_block);
-                    }
-                    id
-                });
+                        let biome_y = if settings.legacy_random_source {
+                            0
+                        } else {
+                            top_block
+                        };
 
-                let top_block = self.top_block_height_exclusive(local_x, local_z);
-
-                context.init_horizontal(x, z);
-
-                let mut stone_depth_above = 0;
-                let mut min = i32::MAX;
-                let mut fluid_height = i32::MIN;
-                for y in (min_y as i32..=top_block).rev() {
-                    let pos = Vector3::new(x, y, z);
-                    let state_id = self.get_block_state(&pos);
-                    if state_id == BlockStateId::AIR {
-                        stone_depth_above = 0;
-                        fluid_height = i32::MIN;
-                        continue;
-                    }
-                    let state = state_id.to_state();
-                    if state.is_air() {
-                        stone_depth_above = 0;
-                        fluid_height = i32::MIN;
-                        continue;
-                    }
-                    if state.is_liquid() {
-                        if fluid_height == i32::MIN {
-                            fluid_height = y + 1;
-                        }
-                        continue;
-                    }
-                    if min >= y {
-                        let shift = min_y << 4;
-                        min = shift as i32;
-
-                        for search_y in ((min_y as i32 - 1)..y).rev() {
-                            if search_y < min_y as i32 {
-                                min = search_y + 1;
-                                break;
+                        let this_biome = check_column_biome.then(|| {
+                            let Some(id) = self.get_terrain_gen_biome_id_from_neighborhood(
+                                surface_biomes,
+                                x,
+                                biome_y,
+                                z,
+                            ) else {
+                                panic!("surface biome neighborhood must cover fuzzy biome lookup");
+                            };
+                            if id == Biome::ERODED_BADLANDS {
+                                terrain_cache
+                                    .terrain_builder
+                                    .place_badlands_pillar(self, x, z, top_block);
                             }
+                            id
+                        });
 
-                            let block_id = self
-                                .get_block_state(&Vector3::new(local_x, search_y, local_z))
-                                .to_block_id();
+                        let top_block = self.top_block_height_exclusive(local_x, local_z);
+                        let hm_index = Self::local_position_to_height_map_index(local_x, local_z);
 
-                            if !(block_id != AIR_BLOCK
-                                && block_id != WATER_BLOCK
-                                && block_id != LAVA_BLOCK)
+                        context.init_horizontal(x, z);
+                        context.lazy_ceiling_min = Some(i32::MAX);
+
+                        let max_y = top_block.min(min_y_i32 + chunk_height - 1);
+                        let surface_min_y = if compiled_rule.uses_preliminary_surface() {
+                            estimate_surface_height(&mut context, surface_height_estimate_sampler)
+                        } else if compiled_rule.below_gradient_fast_path().is_some() {
+                            max_y.saturating_add(1)
+                        } else {
+                            min_y_i32
+                        };
+
+                        let mut stone_depth_above = 0;
+                        let mut fluid_height = i32::MIN;
+                        let above_start = surface_min_y.max(min_y_i32);
+
+                        // 1. Above preliminary surface (y >= surface_min_y): full specialized biome rules.
+                        if max_y >= above_start {
+                            for y in (above_start..=max_y).rev() {
+                                let local_y = y - min_y_i32;
+                                let flat_idx =
+                                    Self::local_pos_to_block_index(local_x, local_y, local_z);
+                                let state_id = self
+                                    .flat_block_map
+                                    .get(flat_idx)
+                                    .copied()
+                                    .unwrap_or(BlockStateId::AIR);
+                                if state_id == BlockStateId::AIR {
+                                    stone_depth_above = 0;
+                                    fluid_height = i32::MIN;
+                                    continue;
+                                }
+                                let state = state_id.to_state();
+                                if state.is_air() {
+                                    stone_depth_above = 0;
+                                    fluid_height = i32::MIN;
+                                    continue;
+                                }
+                                if state.is_liquid() {
+                                    if fluid_height == i32::MIN {
+                                        fluid_height = y + 1;
+                                    }
+                                    continue;
+                                }
+
+                                stone_depth_above += 1;
+                                context.init_vertical(stone_depth_above, 0, y, fluid_height);
+
+                                let new_state = compiled_rule.try_apply_above(
+                                    self,
+                                    &mut context,
+                                    surface_height_estimate_sampler,
+                                );
+
+                                if let Some(new_state) = new_state
+                                    && new_state.id != state_id
+                                {
+                                    let min_hm = self.flat_ocean_floor_height_map[hm_index].min(
+                                        self.flat_motion_blocking_no_leaves_height_map[hm_index],
+                                    );
+                                    if (y as i16) < min_hm && flat_idx < self.flat_block_map.len() {
+                                        self.flat_block_map[flat_idx] = new_state.id;
+                                        if new_state.luminance != 0 {
+                                            self.mark_emissive_section((local_y as usize) >> 4);
+                                        }
+                                    } else {
+                                        self.set_block_state(x, y, z, new_state);
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Below preliminary surface (y < surface_min_y).
+                        let below_top = max_y.min(surface_min_y.saturating_sub(1));
+                        if below_top >= min_y_i32 {
+                            if let Some((grad_rules, max_active_y)) =
+                                compiled_rule.below_gradient_fast_path()
                             {
-                                min = search_y + 1;
-                                break;
+                                let scan_top = below_top.min(max_active_y);
+                                let default_stone_id = self.default_block.id;
+                                let min_hm = self.flat_ocean_floor_height_map[hm_index]
+                                    .min(self.flat_motion_blocking_no_leaves_height_map[hm_index]);
+                                let map_len = self.flat_block_map.len();
+                                for y in (min_y_i32..=scan_top).rev() {
+                                    let local_y = y - min_y_i32;
+                                    let flat_idx =
+                                        Self::local_pos_to_block_index(local_x, local_y, local_z);
+                                    if flat_idx >= map_len {
+                                        continue;
+                                    }
+                                    let state_id = self.flat_block_map[flat_idx];
+                                    if state_id == BlockStateId::AIR {
+                                        continue;
+                                    }
+                                    if state_id != default_stone_id {
+                                        let state = state_id.to_state();
+                                        if state.is_air() || state.is_liquid() {
+                                            continue;
+                                        }
+                                    }
+
+                                    context.block_pos_y = y;
+                                    let mut chosen = None;
+                                    for rule in grad_rules {
+                                        if y <= rule.true_at {
+                                            chosen = Some(rule.state);
+                                            break;
+                                        }
+                                        if y < rule.false_at
+                                            && test_vertical_gradient_resolved(
+                                                rule.true_at,
+                                                rule.false_at,
+                                                rule.splitter_idx,
+                                                rule.random_lo,
+                                                rule.random_hi,
+                                                &context,
+                                            )
+                                        {
+                                            chosen = Some(rule.state);
+                                            break;
+                                        }
+                                    }
+                                    if let Some(new_state) = chosen
+                                        && new_state.id != state_id
+                                    {
+                                        if (y as i16) < min_hm {
+                                            self.flat_block_map[flat_idx] = new_state.id;
+                                            if new_state.luminance != 0 {
+                                                self.mark_emissive_section((local_y as usize) >> 4);
+                                            }
+                                        } else {
+                                            self.set_block_state(x, y, z, new_state);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for y in (min_y_i32..=below_top).rev() {
+                                    let local_y = y - min_y_i32;
+                                    let flat_idx =
+                                        Self::local_pos_to_block_index(local_x, local_y, local_z);
+                                    let state_id = self
+                                        .flat_block_map
+                                        .get(flat_idx)
+                                        .copied()
+                                        .unwrap_or(BlockStateId::AIR);
+                                    if state_id == BlockStateId::AIR {
+                                        stone_depth_above = 0;
+                                        fluid_height = i32::MIN;
+                                        continue;
+                                    }
+                                    let state = state_id.to_state();
+                                    if state.is_air() {
+                                        stone_depth_above = 0;
+                                        fluid_height = i32::MIN;
+                                        continue;
+                                    }
+                                    if state.is_liquid() {
+                                        if fluid_height == i32::MIN {
+                                            fluid_height = y + 1;
+                                        }
+                                        continue;
+                                    }
+
+                                    stone_depth_above += 1;
+                                    context.init_vertical(stone_depth_above, 0, y, fluid_height);
+
+                                    let new_state = compiled_rule.try_apply_below(
+                                        self,
+                                        &mut context,
+                                        surface_height_estimate_sampler,
+                                    );
+
+                                    if let Some(new_state) = new_state
+                                        && new_state.id != state_id
+                                    {
+                                        let min_hm = self.flat_ocean_floor_height_map[hm_index]
+                                            .min(
+                                                self.flat_motion_blocking_no_leaves_height_map
+                                                    [hm_index],
+                                            );
+                                        if (y as i16) < min_hm
+                                            && flat_idx < self.flat_block_map.len()
+                                        {
+                                            self.flat_block_map[flat_idx] = new_state.id;
+                                            if new_state.luminance != 0 {
+                                                self.mark_emissive_section((local_y as usize) >> 4);
+                                            }
+                                        } else {
+                                            self.set_block_state(x, y, z, new_state);
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
+                        if let Some(this_biome) = this_biome
+                            && (this_biome == Biome::FROZEN_OCEAN
+                                || this_biome == Biome::DEEP_FROZEN_OCEAN)
+                        {
+                            let surface_estimate = estimate_surface_height(
+                                &mut context,
+                                surface_height_estimate_sampler,
+                            );
 
-                    stone_depth_above += 1;
-                    let stone_depth_below = y - min + 1;
-                    context.init_vertical(stone_depth_above, stone_depth_below, y, fluid_height);
-
-                    let new_state = try_apply_material_rule(
-                        generator.surface_rule,
-                        self,
-                        &mut context,
-                        surface_height_estimate_sampler,
-                    );
-
-                    if let Some(state) = new_state {
-                        self.set_block_state(x, y, z, state);
+                            terrain_cache.terrain_builder.place_iceberg(
+                                self,
+                                Biome::from_id(this_biome).unwrap_or(&Biome::PLAINS),
+                                x,
+                                z,
+                                surface_estimate,
+                                top_block,
+                                settings.sea_level,
+                                &random_config.base_random_deriver,
+                            );
+                        }
                     }
                 }
-                if let Some(this_biome) = this_biome
-                    && (this_biome == Biome::FROZEN_OCEAN || this_biome == Biome::DEEP_FROZEN_OCEAN)
-                {
-                    let surface_estimate =
-                        estimate_surface_height(&mut context, surface_height_estimate_sampler);
-
-                    terrain_cache.terrain_builder.place_iceberg(
-                        self,
-                        Biome::from_id(this_biome).unwrap_or(&Biome::PLAINS),
-                        x,
-                        z,
-                        surface_estimate,
-                        top_block,
-                        settings.sea_level,
-                        &random_config.base_random_deriver,
-                    );
-                }
-            }
-        }
+            },
+        );
     }
 
     pub fn generate_features_and_structure<T: GenerationCache>(
@@ -1417,14 +1845,12 @@ impl ProtoChunk {
 
         // Vanilla gathers every biome stored in the 3x3 chunk neighborhood before selecting the
         // globally ordered feature set.
-        let mut possible_biomes = Vec::new();
+        let mut possible_biome_bits = [0u64; 4];
         for chunk_x in center_x - 1..=center_x + 1 {
             for chunk_z in center_z - 1..=center_z + 1 {
                 if let Some(chunk) = cache.get_chunk(chunk_x, chunk_z) {
                     for &biome_id in &chunk.flat_biome_map {
-                        if !possible_biomes.contains(&biome_id) {
-                            possible_biomes.push(biome_id);
-                        }
+                        possible_biome_bits[(biome_id >> 6) as usize] |= 1u64 << (biome_id & 63);
                     }
                 }
             }
@@ -1448,18 +1874,21 @@ impl ProtoChunk {
             }
         }
 
+        let active_structures = Self::collect_active_structures(cache, center_x, center_z);
+
         for step in 0..11 {
-            Self::generate_structure_step(
-                cache,
-                block_registry,
-                step,
-                population_seed,
-                random_config.seed as i64,
-            );
+            if !active_structures.is_empty() {
+                Self::generate_structure_step(
+                    cache,
+                    block_registry,
+                    step,
+                    population_seed,
+                    random_config.seed as i64,
+                    &active_structures,
+                );
+            }
 
-            let selected = select_features(&possible_biomes, step);
-
-            for (global_index, feature_enum) in selected {
+            for_each_selected_feature(&possible_biome_bits, step, |global_index, feature_enum| {
                 if let Some(feature) = PLACED_FEATURES.get(&feature_enum) {
                     let decorator_seed =
                         get_decorator_seed(population_seed, global_index as u64, step as u64);
@@ -1476,10 +1905,65 @@ impl ProtoChunk {
                         origin_pos,
                     );
                 }
-            }
+            });
         }
 
         cache.get_center_chunk_mut().stage = StagedChunkEnum::Features;
+    }
+
+    fn collect_active_structures<T: GenerationCache>(
+        cache: &T,
+        center_x: i32,
+        center_z: i32,
+    ) -> Vec<(StructureKeys, Arc<Mutex<StructurePiecesCollector>>)> {
+        let mut active: Vec<(StructureKeys, Arc<Mutex<StructurePiecesCollector>>)> = Vec::new();
+        let mut push_unique =
+            |key: StructureKeys, collector: &Arc<Mutex<StructurePiecesCollector>>| {
+                if !active
+                    .iter()
+                    .any(|(k, c)| *k == key && Arc::ptr_eq(c, collector))
+                {
+                    active.push((key, collector.clone()));
+                }
+            };
+
+        let center_chunk = cache.get_center_chunk();
+        for (&id, instance) in &center_chunk.structure_starts {
+            match instance {
+                StructureInstance::Start(pos) => push_unique(id, &pos.collector),
+                StructureInstance::Reference(collector) => push_unique(id, collector),
+            }
+        }
+        for (id, collector_arc) in &center_chunk.structure_references {
+            push_unique(*id, collector_arc);
+        }
+
+        let start_x = chunk_pos::start_block_x(center_x);
+        let start_z = chunk_pos::start_block_z(center_z);
+        let end_x = start_x + 15;
+        let end_z = start_z + 15;
+
+        let radius = 8;
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                if let Some(neighbor) = cache.try_get_proto_chunk(center_x + dx, center_z + dz) {
+                    for (&id, instance) in &neighbor.structure_starts {
+                        if let StructureInstance::Start(pos) = instance
+                            && pos
+                                .get_bounding_box()
+                                .intersects_raw_xz(start_x, start_z, end_x, end_z)
+                        {
+                            push_unique(id, &pos.collector);
+                        }
+                    }
+                }
+            }
+        }
+
+        active
     }
 
     fn generate_structure_step<T: GenerationCache>(
@@ -1488,6 +1972,7 @@ impl ProtoChunk {
         step: usize,
         population_seed: u64,
         world_seed: i64,
+        active_structures: &[(StructureKeys, Arc<Mutex<StructurePiecesCollector>>)],
     ) {
         static STRUCTURES_PER_STEP: LazyLock<[Vec<StructureKeys>; 11]> = LazyLock::new(|| {
             let mut steps: [Vec<StructureKeys>; 11] = Default::default();
@@ -1500,73 +1985,9 @@ impl ProtoChunk {
             steps
         });
 
-        let (center_x, center_z) = {
-            let center_chunk = cache.get_center_chunk();
-            (center_chunk.x, center_chunk.z)
-        };
-
         let structures = &STRUCTURES_PER_STEP[step];
         for (index, &structure_key) in structures.iter().enumerate() {
-            let mut tasks = Vec::new();
-            {
-                let center_chunk = cache.get_center_chunk();
-
-                for (id, instance) in &center_chunk.structure_starts {
-                    if *id == structure_key {
-                        match instance {
-                            StructureInstance::Start(pos) => tasks.push(pos.collector.clone()),
-                            StructureInstance::Reference(collector) => {
-                                let collector_arc = collector.clone();
-                                if !tasks.iter().any(|t| Arc::ptr_eq(t, &collector_arc)) {
-                                    tasks.push(collector_arc);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                for (id, collector_arc) in &center_chunk.structure_references {
-                    if *id == structure_key && !tasks.iter().any(|t| Arc::ptr_eq(t, collector_arc))
-                    {
-                        tasks.push(collector_arc.clone());
-                    }
-                }
-
-                let start_x = chunk_pos::start_block_x(center_x);
-                let start_z = chunk_pos::start_block_z(center_z);
-                let end_x = start_x + 15;
-                let end_z = start_z + 15;
-
-                let radius = 8;
-                for dx in -radius..=radius {
-                    for dz in -radius..=radius {
-                        if dx == 0 && dz == 0 {
-                            continue;
-                        }
-
-                        let neighbor_x = center_x + dx;
-                        let neighbor_z = center_z + dz;
-
-                        if let Some(neighbor) = cache.try_get_proto_chunk(neighbor_x, neighbor_z) {
-                            for (id, instance) in &neighbor.structure_starts {
-                                if *id == structure_key
-                                    && let StructureInstance::Start(pos) = instance
-                                    && pos
-                                        .get_bounding_box()
-                                        .intersects_raw_xz(start_x, start_z, end_x, end_z)
-                                {
-                                    let collector_arc = pos.collector.clone();
-                                    if !tasks.iter().any(|t| Arc::ptr_eq(t, &collector_arc)) {
-                                        tasks.push(collector_arc);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if tasks.is_empty() {
+            if !active_structures.iter().any(|(k, _)| *k == structure_key) {
                 continue;
             }
 
@@ -1574,11 +1995,13 @@ impl ProtoChunk {
             let mut random = RandomGenerator::Worldgen(WorldgenRandom::from_seed(decorator_seed));
 
             let chunk = cache.get_center_chunk_mut();
-            for collector_arc in tasks {
-                let mut collector = collector_arc
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                collector.generate_in_chunk(chunk, block_registry, &mut random, world_seed);
+            for (k, collector_arc) in active_structures {
+                if *k == structure_key {
+                    let mut collector = collector_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    collector.generate_in_chunk(chunk, block_registry, &mut random, world_seed);
+                }
             }
         }
     }
@@ -1840,18 +2263,18 @@ impl ProtoChunk {
                     continue;
                 }
 
-                let entries = if set.structures.len() == 1 {
-                    set.structures.to_vec()
+                let entries: std::borrow::Cow<'_, [WeightedEntry]> = if set.structures.len() == 1 {
+                    std::borrow::Cow::Borrowed(set.structures)
                 } else {
-                    Self::weighted_structure_order(
+                    std::borrow::Cow::Owned(Self::weighted_structure_order(
                         set.structures,
                         random_config.seed,
                         candidate_chunk_x,
                         candidate_chunk_z,
-                    )
+                    ))
                 };
 
-                for entry in entries {
+                for entry in entries.iter() {
                     let structure = Structure::get(&entry.structure);
 
                     // A structure's placement depends only on its start chunk and the

@@ -1,11 +1,11 @@
 use std::sync::atomic::{
-    AtomicBool, AtomicU32,
+    AtomicBool, AtomicI64, AtomicU32,
     Ordering::{self, Relaxed},
 };
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use bytes::BufMut;
-use crossbeam::atomic::AtomicCell;
+use crate::entity::atomic::{AtomicRot3, AtomicVec3, AtomicVec3i};
+use bytes::{BufMut, Bytes};
 use dashmap::DashMap;
 use pumpkin_data::entity::EntityType;
 use pumpkin_data::packet::CURRENT_MC_VERSION;
@@ -32,7 +32,7 @@ use pumpkin_util::math::vector3::Vector3;
 use pumpkin_util::math::{pack_degrees, position::chunk_section_from_pos};
 use pumpkin_world::cylindrical_chunk_iterator::Cylindrical;
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use uuid::Uuid;
 
 use crate::entity::player::Player;
@@ -45,6 +45,106 @@ use crate::world::chunker::get_view_distance;
 /// Vanilla `VecDeltaCodec.encode`: Java `Math.round` on the 1/4096
 fn encode_pos(value: f64) -> i64 {
     (value * 4096.0 + 0.5).floor() as i64
+}
+
+#[inline]
+const fn pack_chunk_pos(pos: Vector2<i32>) -> i64 {
+    ((pos.x as i64) << 32) | (pos.y as u32 as i64)
+}
+
+#[inline]
+const fn unpack_chunk_pos(packed: i64) -> Vector2<i32> {
+    Vector2::new((packed >> 32) as i32, packed as i32)
+}
+
+struct FastBroadcastCtx<'a> {
+    compression: Option<(usize, u32)>,
+    slot_by_entity_id: FxHashMap<i32, usize>,
+    fast_clients: Vec<&'a JavaClient>,
+}
+
+struct WorkerWireBufs {
+    frames: Vec<Vec<u8>>,
+    raw_lens: Vec<usize>,
+    pkt_counts: Vec<usize>,
+    pkt_scratch: Vec<u8>,
+    frame_scratch: Vec<u8>,
+}
+
+impl WorkerWireBufs {
+    fn new(player_count: usize) -> Self {
+        Self {
+            frames: (0..player_count).map(|_| Vec::new()).collect(),
+            raw_lens: vec![0; player_count],
+            pkt_counts: vec![0; player_count],
+            pkt_scratch: Vec::with_capacity(64),
+            frame_scratch: Vec::with_capacity(96),
+        }
+    }
+
+    fn reset_for(&mut self, player_count: usize) {
+        if self.frames.len() < player_count {
+            self.frames.resize_with(player_count, Vec::new);
+        }
+        for buf in self.frames.iter_mut().take(player_count) {
+            buf.clear();
+        }
+        self.raw_lens.clear();
+        self.raw_lens.resize(player_count, 0);
+        self.pkt_counts.clear();
+        self.pkt_counts.resize(player_count, 0);
+        self.pkt_scratch.clear();
+        self.frame_scratch.clear();
+    }
+}
+
+struct BatchedSink<'a, 'b> {
+    ctx: &'a FastBroadcastCtx<'a>,
+    worker: &'b mut WorkerWireBufs,
+}
+
+impl BatchedSink<'_, '_> {
+    fn emit_java<P: ClientPacket>(&mut self, packet: &P, viewers: &[Arc<Player>]) {
+        self.worker.pkt_scratch.clear();
+        if JavaClient::write_packet_for_version(
+            packet,
+            CURRENT_MC_VERSION,
+            &mut self.worker.pkt_scratch,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let raw_len = self.worker.pkt_scratch.len();
+        self.worker.frame_scratch.clear();
+        let pre_framed_ok = pumpkin_protocol::java::packet_encoder::pre_frame_packet_into(
+            &self.worker.pkt_scratch,
+            self.ctx.compression,
+            &mut self.worker.frame_scratch,
+        )
+        .is_ok();
+
+        let mut fallback_raw: Option<Bytes> = None;
+        for viewer in viewers {
+            let ClientPlatform::Java(java_client) = viewer.client.as_ref() else {
+                continue;
+            };
+            if pre_framed_ok
+                && let Some(&slot) = self
+                    .ctx
+                    .slot_by_entity_id
+                    .get(&viewer.get_entity().entity_id)
+            {
+                self.worker.frames[slot].extend_from_slice(&self.worker.frame_scratch);
+                self.worker.raw_lens[slot] += raw_len;
+                self.worker.pkt_counts[slot] += 1;
+            } else {
+                let data = fallback_raw
+                    .get_or_insert_with(|| Bytes::copy_from_slice(&self.worker.pkt_scratch));
+                java_client.try_enqueue_packet(data.clone());
+            }
+        }
+    }
 }
 
 /// Vanilla `ServerEntity.sendChanges` packet choice.
@@ -81,18 +181,23 @@ pub struct TrackedEntity {
     pub tracking_range: u32,
     pub update_interval: u32,
     pub track_deltas: bool,
-    seen_by: RwLock<FxHashMap<Uuid, Arc<Player>>>,
+    /// Contiguous list of watching players (deduplicated by `entity_id`).
+    seen_by: RwLock<Vec<Arc<Player>>>,
+    /// Lock-free viewer count mirror for O(1) empty checks.
+    viewer_count: AtomicU32,
     /// Bedrock players in `seen_by`.
     bedrock_watchers: AtomicU32,
-    pub last_section_pos: AtomicCell<Vector3<i32>>,
+    /// Packed `(cx, cz)` bucket currently holding this entity in `EntityTracker::chunk_entities`.
+    indexed_chunk: AtomicI64,
+    pub last_section_pos: AtomicVec3i,
     pos_dirty: AtomicBool,
     tick_count: AtomicU32,
     teleport_delay: AtomicU32,
     was_on_ground: AtomicBool,
     was_riding: AtomicBool,
-    bedrock_pos: AtomicCell<Vector3<f64>>,
+    bedrock_pos: AtomicVec3,
     /// Packed pitch, yaw, head yaw.
-    bedrock_rot: AtomicCell<[u8; 3]>,
+    bedrock_rot: AtomicRot3,
 }
 
 impl TrackedEntity {
@@ -120,22 +225,25 @@ impl TrackedEntity {
         base.last_sent_yaw.store(rot[1], Relaxed);
         base.last_sent_head_yaw.store(rot[2], Relaxed);
         let last_section_pos = chunk_section_from_pos(&base.block_pos.load());
+        let initial_chunk = base.chunk_pos.load();
         Self {
             entity,
             entity_id,
             tracking_range: range,
             update_interval,
             track_deltas,
-            seen_by: RwLock::default(),
+            seen_by: RwLock::new(Vec::new()),
+            viewer_count: AtomicU32::new(0),
             bedrock_watchers: AtomicU32::new(0),
-            last_section_pos: AtomicCell::new(last_section_pos),
+            indexed_chunk: AtomicI64::new(pack_chunk_pos(initial_chunk)),
+            last_section_pos: AtomicVec3i::new(last_section_pos),
             pos_dirty: AtomicBool::new(false),
             tick_count: AtomicU32::new(0),
             teleport_delay: AtomicU32::new(0),
             was_on_ground: AtomicBool::new(on_ground),
             was_riding: AtomicBool::new(false),
-            bedrock_pos: AtomicCell::new(bedrock_pos),
-            bedrock_rot: AtomicCell::new(rot),
+            bedrock_pos: AtomicVec3::new(bedrock_pos),
+            bedrock_rot: AtomicRot3::new(rot),
         }
     }
 
@@ -144,27 +252,46 @@ impl TrackedEntity {
         self.bedrock_watchers.load(Relaxed) > 0
     }
 
+    #[inline]
     #[must_use]
     pub fn has_viewers(&self) -> bool {
-        !self
-            .seen_by
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
+        self.viewer_count.load(Relaxed) > 0
     }
 
     #[must_use]
     pub fn is_seen_by(&self, uuid: &Uuid) -> bool {
+        if !self.has_viewers() {
+            return false;
+        }
         self.seen_by
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(uuid)
+            .iter()
+            .any(|p| p.gameprofile.id == *uuid)
+    }
+
+    #[inline]
+    fn is_seen_by_id(&self, player_entity_id: i32) -> bool {
+        if !self.has_viewers() {
+            return false;
+        }
+        self.seen_by
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|p| p.get_entity().entity_id == player_entity_id)
     }
 
     /// Vanilla `ServerEntity.sendChanges`. Non-player entities only.
     pub fn send_changes(&self, world: &World) {
+        self.send_changes_inner(world, None);
+    }
+
+    fn send_changes_inner(&self, world: &World, mut sink: Option<&mut BatchedSink<'_, '_>>) {
         let entity = self.entity.get_entity();
-        self.send_bedrock_move(entity, world);
+        if world.bedrock_player_count.load(Relaxed) > 0 {
+            self.send_bedrock_move(entity, world);
+        }
         let tick = self.tick_count.fetch_add(1, Relaxed);
         let needs_sync = entity.velocity_dirty.swap(false, Ordering::SeqCst);
         // Head yaw stays live every tick, only position/rotation sync is throttled.
@@ -179,7 +306,14 @@ impl TrackedEntity {
 
             if self.entity.is_passenger() {
                 if rot_changed {
-                    self.send_move(entity, MoveSync::Rot, yaw, pitch, world);
+                    self.send_move(
+                        entity,
+                        MoveSync::Rot,
+                        yaw,
+                        pitch,
+                        world,
+                        sink.as_deref_mut(),
+                    );
                     entity.last_sent_yaw.store(yaw, Relaxed);
                     entity.last_sent_pitch.store(pitch, Relaxed);
                 }
@@ -187,17 +321,24 @@ impl TrackedEntity {
                 entity.send_dirty_entity_data();
                 self.was_riding.store(true, Relaxed);
             } else if let Some(steps) = self.entity.minecart_lerp_steps() {
-                self.send_minecart_steps(entity, steps, tick, rot_changed, world);
+                self.send_minecart_steps(
+                    entity,
+                    steps,
+                    tick,
+                    rot_changed,
+                    world,
+                    sink.as_deref_mut(),
+                );
                 entity.last_sent_yaw.store(yaw, Relaxed);
                 entity.last_sent_pitch.store(pitch, Relaxed);
             } else {
                 let pos = entity.pos.load();
                 let sync = self.pick_move(entity, pos, tick, rot_changed);
                 if needs_sync || self.track_deltas || entity.is_fall_flying() {
-                    self.send_motion(entity, world);
+                    self.send_motion(entity, world, sink.as_deref_mut());
                 }
                 if let Some(sync) = sync {
-                    self.send_move(entity, sync, yaw, pitch, world);
+                    self.send_move(entity, sync, yaw, pitch, world, sink.as_deref_mut());
                 }
                 entity.send_dirty_entity_data();
                 if let Some(sync) = sync {
@@ -216,15 +357,42 @@ impl TrackedEntity {
         // Vanilla `ServerEntity.sendChanges`: after the needsSync block, `syncVelocity`
         // (`hurtMarked`) sends motion to tracking players (and self, for players).
         if entity.sync_velocity.swap(false, Ordering::SeqCst) {
-            self.send_motion(entity, world);
+            self.send_motion(entity, world, sink.as_deref_mut());
         }
 
         // Java `CHeadRot` is per-tick. Bedrock watchers of this entity get head yaw from
         // `send_bedrock_move` (`MoveActorDelta` HAS_HEAD_YAW), not from this packet.
         let head_yaw = pack_degrees(entity.head_yaw.load());
         if head_yaw != entity.last_sent_head_yaw.load(Relaxed) {
-            self.send_to_tracking_players(&CHeadRot::new(VarInt(self.entity_id), head_yaw), world);
+            self.send_java_or_batched(
+                &CHeadRot::new(VarInt(self.entity_id), head_yaw),
+                world,
+                sink,
+            );
             entity.last_sent_head_yaw.store(head_yaw, Relaxed);
+        }
+    }
+
+    #[inline]
+    fn send_java_or_batched<P: ClientPacket + Sync>(
+        &self,
+        packet: &P,
+        world: &World,
+        sink: Option<&mut BatchedSink<'_, '_>>,
+    ) {
+        if !self.has_viewers() {
+            return;
+        }
+        if let Some(sink) = sink {
+            let seen_by = self
+                .seen_by
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !seen_by.is_empty() {
+                sink.emit_java(packet, &seen_by);
+            }
+        } else {
+            self.send_to_tracking_players(packet, world);
         }
     }
 
@@ -288,6 +456,7 @@ impl TrackedEntity {
         tick: u32,
         rot_changed: bool,
         world: &World,
+        sink: Option<&mut BatchedSink<'_, '_>>,
     ) {
         entity.send_dirty_entity_data();
         let pos = entity.pos.load();
@@ -308,49 +477,84 @@ impl TrackedEntity {
                     pitch: entity.pitch.load(),
                     weight: 1.0,
                 };
-                self.send_to_tracking_players(&CMoveMinecartAlongTrack::new(id, &[step]), world);
+                self.send_java_or_batched(&CMoveMinecartAlongTrack::new(id, &[step]), world, sink);
             }
         } else {
-            self.send_to_tracking_players(&CMoveMinecartAlongTrack::new(id, &steps), world);
+            self.send_java_or_batched(&CMoveMinecartAlongTrack::new(id, &steps), world, sink);
         }
         entity.last_sent_pos.store(pos);
     }
 
-    fn send_motion(&self, entity: &Entity, world: &World) {
+    fn send_motion(&self, entity: &Entity, world: &World, sink: Option<&mut BatchedSink<'_, '_>>) {
         let velocity = entity.velocity.load();
         if entity.velocity_changed_since_sent() {
             entity.last_sent_velocity.store(velocity);
-            self.send_to_tracking_players_editioned(
-                &CEntityVelocity::new(VarInt(self.entity_id), velocity),
-                &CSetActorMotion {
-                    target_runtime_id: VarULong(self.entity_id as u64),
-                    motion: velocity.to_f32_lossy(),
-                    tick: VarULong(0),
-                },
-                world,
-            );
+            let je_packet = CEntityVelocity::new(VarInt(self.entity_id), velocity);
+            let be_packet = CSetActorMotion {
+                target_runtime_id: VarULong(self.entity_id as u64),
+                motion: velocity.to_f32_lossy(),
+                tick: VarULong(0),
+            };
+            if let Some(sink) = sink {
+                if !self.has_viewers() {
+                    return;
+                }
+                let seen_by = self
+                    .seen_by
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if seen_by.is_empty() {
+                    return;
+                }
+                sink.emit_java(&je_packet, &seen_by);
+                if self.has_bedrock_watchers() {
+                    World::broadcast_bedrock_grouped(
+                        &be_packet,
+                        seen_by.iter().filter_map(|p| match p.client.as_ref() {
+                            ClientPlatform::Bedrock(be_client) => Some(be_client),
+                            ClientPlatform::Java(_) | ClientPlatform::SimulatedPlayer(_) => None,
+                        }),
+                    );
+                }
+            } else {
+                self.send_to_tracking_players_editioned(&je_packet, &be_packet, world);
+            }
         }
     }
 
     /// Java only -> Bedrock uses [`Self::send_bedrock_move`].
-    fn send_move(&self, entity: &Entity, sync: MoveSync, yaw: u8, pitch: u8, world: &World) {
+    fn send_move(
+        &self,
+        entity: &Entity,
+        sync: MoveSync,
+        yaw: u8,
+        pitch: u8,
+        world: &World,
+        sink: Option<&mut BatchedSink<'_, '_>>,
+    ) {
         let on_ground = entity.on_ground.load(Relaxed);
         let id = VarInt(self.entity_id);
         match sync {
             MoveSync::Pos(delta) => {
-                self.send_to_tracking_players(&CUpdateEntityPos::new(id, delta, on_ground), world);
-            }
-            MoveSync::Rot => {
-                self.send_to_tracking_players(
-                    &CUpdateEntityRot::new(id, yaw, pitch, on_ground),
+                self.send_java_or_batched(
+                    &CUpdateEntityPos::new(id, delta, on_ground),
                     world,
+                    sink,
                 );
             }
-            MoveSync::PosRot(delta) => self.send_to_tracking_players(
+            MoveSync::Rot => {
+                self.send_java_or_batched(
+                    &CUpdateEntityRot::new(id, yaw, pitch, on_ground),
+                    world,
+                    sink,
+                );
+            }
+            MoveSync::PosRot(delta) => self.send_java_or_batched(
                 &CUpdateEntityPosRot::new(id, delta, yaw, pitch, on_ground),
                 world,
+                sink,
             ),
-            MoveSync::Absolute => self.send_to_tracking_players(
+            MoveSync::Absolute => self.send_java_or_batched(
                 &CEntityPositionSync::new(
                     id,
                     entity.pos.load(),
@@ -360,12 +564,14 @@ impl TrackedEntity {
                     on_ground,
                 ),
                 world,
+                sink,
             ),
         }
     }
 
     /// Bedrock -> every tick, only changed fields.
     fn send_bedrock_move(&self, entity: &Entity, world: &World) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::TrackerBedrockMove);
         let pos = self.entity.bedrock_pos();
         let rot = [
             pack_degrees(entity.pitch.load()),
@@ -433,30 +639,23 @@ impl TrackedEntity {
         );
     }
 
-    fn collect_indirect_passengers(
-        entity: &Arc<dyn EntityBase>,
-        result: &mut Vec<Arc<dyn EntityBase>>,
-    ) {
-        if let Ok(passengers) = entity.get_entity().passengers.try_lock() {
+    fn max_passenger_tracking_range(entity: &Entity, mut max_range: u32) -> u32 {
+        if let Ok(passengers) = entity.passengers.try_lock() {
             for passenger in passengers.iter() {
-                result.push(passenger.clone());
-                Self::collect_indirect_passengers(passenger, result);
+                let p_entity = passenger.get_entity();
+                let passenger_range = p_entity.entity_type.client_tracking_range;
+                if passenger_range > max_range {
+                    max_range = passenger_range;
+                }
+                max_range = Self::max_passenger_tracking_range(p_entity, max_range);
             }
         }
+        max_range
     }
 
     #[must_use]
     pub fn get_effective_range(&self) -> u32 {
-        let mut effective_range = self.tracking_range;
-        let mut passengers = Vec::new();
-        Self::collect_indirect_passengers(&self.entity, &mut passengers);
-        for passenger in passengers {
-            let passenger_range = passenger.get_entity().entity_type.client_tracking_range;
-            if passenger_range > effective_range {
-                effective_range = passenger_range;
-            }
-        }
-        effective_range
+        Self::max_passenger_tracking_range(self.entity.get_entity(), self.tracking_range)
     }
 
     fn broadcast_to_player(&self, player: &Player) -> bool {
@@ -512,13 +711,8 @@ impl TrackedEntity {
         let range_sq = visible_range_blocks * visible_range_blocks;
 
         if dist_sq <= range_sq && self.broadcast_to_player(player) {
-            if !chunk_changed
-                && self
-                    .seen_by
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains_key(&player.gameprofile.id)
-            {
+            let player_entity_id = player.get_entity().entity_id;
+            if !chunk_changed && self.is_seen_by_id(player_entity_id) {
                 return;
             }
             // Vanilla `isChunkTracked`: never spawn before the chunk packet.
@@ -528,21 +722,25 @@ impl TrackedEntity {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_chunk_ready(&entity_chunk)
             {
-                if chunk_changed
-                    && self
-                        .seen_by
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .contains_key(&player.gameprofile.id)
-                {
+                if chunk_changed && self.is_seen_by_id(player_entity_id) {
                     return;
                 }
-                let inserted = self
-                    .seen_by
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(player.gameprofile.id, player.clone())
-                    .is_none();
+                let inserted = {
+                    let mut guard = self
+                        .seen_by
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard
+                        .iter()
+                        .any(|p| p.get_entity().entity_id == player_entity_id)
+                    {
+                        false
+                    } else {
+                        guard.push(player.clone());
+                        self.viewer_count.fetch_add(1, Relaxed);
+                        true
+                    }
+                };
                 if inserted {
                     if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
                         self.bedrock_watchers.fetch_add(1, Relaxed);
@@ -948,6 +1146,7 @@ impl TrackedEntity {
                 .seen_by
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.viewer_count.store(0, Relaxed);
             std::mem::take(&mut *guard)
         };
         if seen_by.is_empty() {
@@ -955,12 +1154,12 @@ impl TrackedEntity {
         }
         let entity_ids = [self.entity_id.into()];
         let je_packet = CRemoveEntities::new(&entity_ids);
-        World::broadcast_java_players(&je_packet, seen_by.values());
+        World::broadcast_java_players(&je_packet, seen_by.iter());
         if had_bedrock {
             let be_packet = CRemoveActor::new(VarLong(i64::from(self.entity_id)));
             World::broadcast_bedrock_grouped(
                 &be_packet,
-                seen_by.values().filter_map(|p| match p.client.as_ref() {
+                seen_by.iter().filter_map(|p| match p.client.as_ref() {
                     ClientPlatform::Bedrock(be_client) => Some(be_client),
                     ClientPlatform::Java(_) | ClientPlatform::SimulatedPlayer(_) => None,
                 }),
@@ -970,20 +1169,24 @@ impl TrackedEntity {
 
     /// Vanilla `TrackedEntity.removePlayer`: despawn on the client, only if it was paired.
     pub fn remove_player(&self, player: &Player) {
-        if !self
-            .seen_by
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&player.gameprofile.id)
-        {
+        let player_entity_id = player.get_entity().entity_id;
+        if !self.is_seen_by_id(player_entity_id) {
             return;
         }
-        let removed = self
-            .seen_by
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&player.gameprofile.id)
-            .is_some();
+        let removed = {
+            let mut guard = self
+                .seen_by
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .iter()
+                .position(|p| p.get_entity().entity_id == player_entity_id)
+                .is_some_and(|idx| {
+                    guard.swap_remove(idx);
+                    self.viewer_count.fetch_sub(1, Relaxed);
+                    true
+                })
+        };
         if removed {
             if matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
                 self.bedrock_watchers.fetch_sub(1, Relaxed);
@@ -994,26 +1197,33 @@ impl TrackedEntity {
 
     /// Forgets the player as a viewer without a removal packet; the client already dropped it.
     pub fn forget_player(&self, player: &Player) {
-        if !self
-            .seen_by
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&player.gameprofile.id)
-        {
+        let player_entity_id = player.get_entity().entity_id;
+        if !self.is_seen_by_id(player_entity_id) {
             return;
         }
-        let removed = self
-            .seen_by
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&player.gameprofile.id)
-            .is_some();
+        let removed = {
+            let mut guard = self
+                .seen_by
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .iter()
+                .position(|p| p.get_entity().entity_id == player_entity_id)
+                .is_some_and(|idx| {
+                    guard.swap_remove(idx);
+                    self.viewer_count.fetch_sub(1, Relaxed);
+                    true
+                })
+        };
         if removed && matches!(player.client.as_ref(), ClientPlatform::Bedrock(_)) {
             self.bedrock_watchers.fetch_sub(1, Relaxed);
         }
     }
 
     pub fn send_to_tracking_players<P: ClientPacket + Sync>(&self, packet: &P, _world: &World) {
+        if !self.has_viewers() {
+            return;
+        }
         let seen_by = self
             .seen_by
             .read()
@@ -1021,7 +1231,7 @@ impl TrackedEntity {
         if seen_by.is_empty() {
             return;
         }
-        World::broadcast_java_players(packet, seen_by.values());
+        World::broadcast_java_players(packet, seen_by.iter());
     }
 
     pub fn send_to_tracking_players_bedrock<P: BClientPacket + Sync>(
@@ -1036,7 +1246,7 @@ impl TrackedEntity {
             .seen_by
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let recipients = seen_by.values().filter_map(|p| {
+        let recipients = seen_by.iter().filter_map(|p| {
             if let ClientPlatform::Bedrock(client) = p.client.as_ref() {
                 return Some(client);
             }
@@ -1051,6 +1261,9 @@ impl TrackedEntity {
         be_packet: &B,
         _world: &World,
     ) {
+        if !self.has_viewers() {
+            return;
+        }
         let seen_by = self
             .seen_by
             .read()
@@ -1058,11 +1271,11 @@ impl TrackedEntity {
         if seen_by.is_empty() {
             return;
         }
-        World::broadcast_java_players(je_packet, seen_by.values());
+        World::broadcast_java_players(je_packet, seen_by.iter());
         if self.has_bedrock_watchers() {
             World::broadcast_bedrock_grouped(
                 be_packet,
-                seen_by.values().filter_map(|p| match p.client.as_ref() {
+                seen_by.iter().filter_map(|p| match p.client.as_ref() {
                     ClientPlatform::Bedrock(be_client) => Some(be_client),
                     ClientPlatform::Java(_) | ClientPlatform::SimulatedPlayer(_) => None,
                 }),
@@ -1102,6 +1315,9 @@ impl TrackedEntity {
         _world: &World,
         filter: F,
     ) {
+        if !self.has_viewers() {
+            return;
+        }
         let seen_by = self
             .seen_by
             .read()
@@ -1109,7 +1325,7 @@ impl TrackedEntity {
         if seen_by.is_empty() {
             return;
         }
-        World::broadcast_java_players(packet, seen_by.values().filter(|p| filter(p)));
+        World::broadcast_java_players(packet, seen_by.iter().filter(|p| filter(p)));
     }
 
     pub fn send_to_tracking_players_filtered_editioned<
@@ -1123,6 +1339,9 @@ impl TrackedEntity {
         _world: &World,
         filter: F,
     ) {
+        if !self.has_viewers() {
+            return;
+        }
         let seen_by = self
             .seen_by
             .read()
@@ -1131,12 +1350,12 @@ impl TrackedEntity {
             return;
         }
         if !self.has_bedrock_watchers() {
-            World::broadcast_java_players(je_packet, seen_by.values().filter(|p| filter(p)));
+            World::broadcast_java_players(je_packet, seen_by.iter().filter(|p| filter(p)));
             return;
         }
         let mut java_recipients = Vec::new();
         let mut bedrock_recipients = Vec::new();
-        for p in seen_by.values().filter(|p| filter(p)) {
+        for p in seen_by.iter().filter(|p| filter(p)) {
             match p.client.as_ref() {
                 ClientPlatform::Java(java_client) => java_recipients.push(java_client),
                 ClientPlatform::Bedrock(be_client) => bedrock_recipients.push(be_client),
@@ -1150,6 +1369,14 @@ impl TrackedEntity {
 
 pub struct EntityTracker {
     pub entity_map: DashMap<i32, Arc<TrackedEntity>>,
+    /// Chunk-indexed spatial directory: `(cx, cz)` -> entities residing in that chunk.
+    chunk_entities: DashMap<Vector2<i32>, Vec<Arc<TrackedEntity>>>,
+    /// Flat list of all tracked entities refreshed lazily on add/remove so `update_all`
+    /// avoids scanning every `DashMap` shard each tick.
+    flat_cache: RwLock<Vec<Arc<TrackedEntity>>>,
+    flat_dirty: AtomicBool,
+    /// Persistent pool of per-worker coalesced wire buffers reused across ticks (zero hot allocs).
+    wire_pool: Mutex<Vec<WorkerWireBufs>>,
 }
 
 impl Default for EntityTracker {
@@ -1163,6 +1390,43 @@ impl EntityTracker {
     pub fn new() -> Self {
         Self {
             entity_map: DashMap::new(),
+            chunk_entities: DashMap::new(),
+            flat_cache: RwLock::new(Vec::new()),
+            flat_dirty: AtomicBool::new(false),
+            wire_pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn index_insert(&self, chunk: Vector2<i32>, tracked: &Arc<TrackedEntity>) {
+        self.chunk_entities
+            .entry(chunk)
+            .or_default()
+            .push(tracked.clone());
+    }
+
+    fn index_remove(&self, chunk: Vector2<i32>, entity_id: i32) {
+        let is_empty = self
+            .chunk_entities
+            .get_mut(&chunk)
+            .is_some_and(|mut bucket| {
+                if let Some(idx) = bucket.iter().position(|t| t.entity_id == entity_id) {
+                    bucket.swap_remove(idx);
+                }
+                bucket.is_empty()
+            });
+        if is_empty {
+            self.chunk_entities.remove_if(&chunk, |_, v| v.is_empty());
+        }
+    }
+
+    fn reindex_entity(&self, tracked: &Arc<TrackedEntity>, new_chunk: Vector2<i32>) {
+        let new_packed = pack_chunk_pos(new_chunk);
+        let old_packed = tracked.indexed_chunk.swap(new_packed, Ordering::AcqRel);
+        if old_packed != new_packed {
+            self.index_remove(unpack_chunk_pos(old_packed), tracked.entity_id);
+            if self.entity_map.contains_key(&tracked.entity_id) {
+                self.index_insert(new_chunk, tracked);
+            }
         }
     }
 
@@ -1211,7 +1475,15 @@ impl EntityTracker {
             update_interval,
             track_deltas,
         ));
-        self.entity_map.insert(entity_id, tracked.clone());
+        let initial_chunk = unpack_chunk_pos(tracked.indexed_chunk.load(Relaxed));
+        if let Some(old) = self.entity_map.insert(entity_id, tracked.clone()) {
+            self.index_remove(
+                unpack_chunk_pos(old.indexed_chunk.load(Relaxed)),
+                old.entity_id,
+            );
+        }
+        self.index_insert(initial_chunk, &tracked);
+        self.flat_dirty.store(true, Ordering::Release);
 
         let players = world.players.load();
         tracked.update_players(players.as_ref(), world);
@@ -1230,6 +1502,11 @@ impl EntityTracker {
     /// Vanilla `PlayerList.respawn` -> viewers drop the dead entity, then spawn it fresh.
     pub fn respawn_entity(&self, entity: &Arc<dyn EntityBase>, world: &World) {
         if let Some((_, tracked)) = self.entity_map.remove(&entity.get_entity().entity_id) {
+            self.index_remove(
+                unpack_chunk_pos(tracked.indexed_chunk.load(Relaxed)),
+                tracked.entity_id,
+            );
+            self.flat_dirty.store(true, Ordering::Release);
             tracked.broadcast_removed(world);
         }
         self.add_entity(entity, world);
@@ -1246,23 +1523,33 @@ impl EntityTracker {
         }
     }
 
-    /// Pairs entities in chunks whose packet was just queued for `player`.
+    /// Pairs entities in chunks whose packet was just queued for `player` using the O(1)
+    /// chunk spatial index instead of scanning every entity in the world.
     pub fn update_player_chunks(
         &self,
         player: &Arc<Player>,
         world: &World,
         chunks: &[Vector2<i32>],
     ) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::TrackerUpdatePlayerChunks);
         if chunks.is_empty() {
             return;
         }
-        let chunks: FxHashSet<_> = chunks.iter().copied().collect();
         let entity_id = player.get_entity().entity_id;
-        for entry in &self.entity_map {
-            if *entry.key() != entity_id
-                && chunks.contains(&entry.value().entity.get_entity().chunk_pos.load())
-            {
-                entry.value().update_player(player, world);
+        let mut candidates = Vec::new();
+        for &chunk_pos in chunks {
+            let Some(bucket) = self.chunk_entities.get(&chunk_pos) else {
+                continue;
+            };
+            candidates.clear();
+            for tracked in bucket.iter() {
+                if tracked.entity_id != entity_id {
+                    candidates.push(tracked.clone());
+                }
+            }
+            drop(bucket);
+            for tracked in &candidates {
+                tracked.update_player(player, world);
             }
         }
     }
@@ -1276,6 +1563,11 @@ impl EntityTracker {
         }
 
         if let Some((_, tracked)) = self.entity_map.remove(&entity_id) {
+            self.index_remove(
+                unpack_chunk_pos(tracked.indexed_chunk.load(Relaxed)),
+                tracked.entity_id,
+            );
+            self.flat_dirty.store(true, Ordering::Release);
             tracked.broadcast_removed(world);
         }
     }
@@ -1283,20 +1575,34 @@ impl EntityTracker {
     pub fn update_player_position(&self, player: &Arc<Player>, _world: &World) {
         let player_id = player.get_entity().entity_id;
         if let Some(tracked) = self.entity_map.get(&player_id) {
-            tracked.pos_dirty.store(true, Relaxed);
+            let new_chunk = player.get_entity().chunk_pos.load();
+            if tracked.indexed_chunk.load(Relaxed) == pack_chunk_pos(new_chunk) {
+                tracked.pos_dirty.store(true, Relaxed);
+            } else {
+                let tracked_arc = tracked.value().clone();
+                drop(tracked);
+                self.reindex_entity(&tracked_arc, new_chunk);
+                tracked_arc.pos_dirty.store(true, Relaxed);
+            }
         }
     }
 
     pub fn update_entity_position(&self, entity: &dyn EntityBase, world: &World) {
         if let Some(tracked) = self.entity_map.get(&entity.get_entity().entity_id) {
+            let tracked_arc = tracked.value().clone();
+            drop(tracked);
             let new_pos = chunk_section_from_pos(&entity.get_entity().block_pos.load());
-            tracked.last_section_pos.store(new_pos);
+            tracked_arc.last_section_pos.store(new_pos);
+            let new_chunk = entity.get_entity().chunk_pos.load();
+            self.reindex_entity(&tracked_arc, new_chunk);
             let players = world.players.load();
-            tracked.update_players(players.as_ref(), world);
+            tracked_arc.update_players(players.as_ref(), world);
         }
     }
 
+    #[expect(clippy::too_many_lines)]
     pub fn update_all(&self, world: &World) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldEntityTracker);
         let players = world.players.load();
         let all_snapshots: Vec<PlayerViewSnapshot<'_>> = players
             .iter()
@@ -1312,36 +1618,60 @@ impl EntityTracker {
             })
             .collect();
 
-        let tracked_entities: Vec<Arc<TrackedEntity>> = self
-            .entity_map
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect();
+        let tracked_entities: Vec<Arc<TrackedEntity>> = {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::TrackerCollect);
+            if self.flat_dirty.swap(false, Ordering::AcqRel) {
+                let fresh: Vec<Arc<TrackedEntity>> = self
+                    .entity_map
+                    .iter()
+                    .map(|entry| entry.value().clone())
+                    .collect();
+                let mut guard = self
+                    .flat_cache
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.clone_from(&fresh);
+                fresh
+            } else {
+                self.flat_cache
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }
+        };
 
         let mut entity_moved = vec![false; tracked_entities.len()];
-        let moved_player_ids: FxHashSet<i32> = tracked_entities
-            .par_iter()
-            .zip(entity_moved.par_iter_mut())
-            .filter_map(|(tracked, moved_slot)| {
-                let new_pos = chunk_section_from_pos(&tracked.entity.get_entity().block_pos.load());
-                let old_pos = tracked.last_section_pos.load();
-                let section_changed = old_pos != new_pos;
-                let sub_section_moved = tracked.pos_dirty.swap(false, Relaxed);
-                if !section_changed && !sub_section_moved {
-                    None
-                } else {
-                    *moved_slot = true;
-                    let chunk_changed = old_pos.x != new_pos.x || old_pos.z != new_pos.z;
-                    tracked.update_players_from_snapshots(&all_snapshots, chunk_changed);
-                    if section_changed {
-                        tracked.last_section_pos.store(new_pos);
+        let moved_player_ids: FxHashSet<i32> = {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::TrackerMovedPass);
+            tracked_entities
+                .par_iter()
+                .zip(entity_moved.par_iter_mut())
+                .filter_map(|(tracked, moved_slot)| {
+                    let base = tracked.entity.get_entity();
+                    let new_pos = chunk_section_from_pos(&base.block_pos.load());
+                    let old_pos = tracked.last_section_pos.load();
+                    let section_changed = old_pos != new_pos;
+                    let sub_section_moved = tracked.pos_dirty.swap(false, Relaxed);
+                    if !section_changed && !sub_section_moved {
+                        None
+                    } else {
+                        *moved_slot = true;
+                        let chunk_changed = old_pos.x != new_pos.x || old_pos.z != new_pos.z;
+                        if chunk_changed {
+                            self.reindex_entity(tracked, Vector2::new(new_pos.x, new_pos.z));
+                        }
+                        tracked.update_players_from_snapshots(&all_snapshots, chunk_changed);
+                        if section_changed {
+                            tracked.last_section_pos.store(new_pos);
+                        }
+                        tracked.entity.get_player().map(|_| tracked.entity_id)
                     }
-                    tracked.entity.get_player().map(|_| tracked.entity_id)
-                }
-            })
-            .collect();
+                })
+                .collect()
+        };
 
         if !moved_player_ids.is_empty() {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::TrackerUnmovedPass);
             let moved_snapshots: Vec<PlayerViewSnapshot<'_>> = all_snapshots
                 .iter()
                 .copied()
@@ -1357,12 +1687,116 @@ impl EntityTracker {
                 });
         }
 
-        tracked_entities.par_iter().for_each(|tracked| {
-            if tracked.entity.get_player().is_none() {
-                tracked.send_changes(world);
-            } else if tracked.entity.get_entity().synched_data.is_dirty() {
-                tracked.entity.get_entity().send_dirty_entity_data();
+        {
+            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::TrackerSendChanges);
+
+            // Build per-tick fast-path Java broadcast table so all mob movement/velocity/head-rot
+            // packets coalesce into ONE pre-framed wire buffer per player per tick with zero
+            // cross-thread mutex contention or per-packet `Bytes` heap allocations.
+            let mut fast_clients: Vec<&JavaClient> = Vec::with_capacity(players.len());
+            let mut slot_by_entity_id: FxHashMap<i32, usize> =
+                FxHashMap::with_capacity_and_hasher(players.len(), FxBuildHasher);
+            let mut common_compression: Option<Option<(usize, u32)>> = None;
+
+            for player in players.iter() {
+                if let ClientPlatform::Java(jc) = player.client.as_ref()
+                    && jc.can_bypass_packet_sent()
+                {
+                    let comp = jc.compression();
+                    let matches_common = common_compression.map_or_else(
+                        || {
+                            common_compression = Some(comp);
+                            true
+                        },
+                        |existing| existing == comp,
+                    );
+                    if matches_common {
+                        let slot = fast_clients.len();
+                        fast_clients.push(jc);
+                        slot_by_entity_id.insert(player.get_entity().entity_id, slot);
+                    }
+                }
             }
-        });
+
+            if fast_clients.is_empty() {
+                tracked_entities.par_iter().for_each(|tracked| {
+                    if tracked.entity.get_player().is_none() {
+                        tracked.send_changes(world);
+                    } else if tracked.entity.get_entity().synched_data.is_dirty() {
+                        tracked.entity.get_entity().send_dirty_entity_data();
+                    }
+                });
+            } else {
+                let n_fast = fast_clients.len();
+                let ctx = FastBroadcastCtx {
+                    compression: common_compression.flatten(),
+                    slot_by_entity_id,
+                    fast_clients,
+                };
+
+                let worker_bufs: Vec<WorkerWireBufs> = tracked_entities
+                    .par_iter()
+                    .fold(
+                        || {
+                            self.wire_pool
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .pop()
+                                .map_or_else(
+                                    || WorkerWireBufs::new(n_fast),
+                                    |mut wb| {
+                                        wb.reset_for(n_fast);
+                                        wb
+                                    },
+                                )
+                        },
+                        |mut worker, tracked| {
+                            if tracked.entity.get_player().is_none() {
+                                let mut sink = BatchedSink {
+                                    ctx: &ctx,
+                                    worker: &mut worker,
+                                };
+                                tracked.send_changes_inner(world, Some(&mut sink));
+                            } else if tracked.entity.get_entity().synched_data.is_dirty() {
+                                tracked.entity.get_entity().send_dirty_entity_data();
+                            }
+                            worker
+                        },
+                    )
+                    .collect();
+
+                // Flush ONE coalesced pre-framed wire buffer per fast-path player.
+                for (slot, client) in ctx.fast_clients.iter().enumerate() {
+                    let mut total_frame_bytes = 0usize;
+                    let mut total_raw_len = 0usize;
+                    let mut total_pkts = 0usize;
+                    for wb in &worker_bufs {
+                        total_frame_bytes += wb.frames[slot].len();
+                        total_raw_len += wb.raw_lens[slot];
+                        total_pkts += wb.pkt_counts[slot];
+                    }
+                    if total_frame_bytes == 0 {
+                        continue;
+                    }
+                    let mut merged = Vec::with_capacity(total_frame_bytes);
+                    for wb in &worker_bufs {
+                        if !wb.frames[slot].is_empty() {
+                            merged.extend_from_slice(&wb.frames[slot]);
+                        }
+                    }
+                    client.try_enqueue_pre_framed_wire_counted(
+                        Bytes::from(merged),
+                        total_raw_len,
+                        total_pkts,
+                    );
+                }
+
+                // Return pooled worker buffers for zero-allocation reuse on the next tick.
+                self.wire_pool
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend(worker_bufs);
+            }
+        }
     }
 }

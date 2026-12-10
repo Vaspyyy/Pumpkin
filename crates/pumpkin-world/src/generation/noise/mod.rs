@@ -148,14 +148,14 @@ impl<'a> ChunkNoiseGenerator<'a> {
         let aquifer_sampler = if aquifers {
             let section_x = section_coords::block_to_section(volume.min_block_x);
             let section_z = section_coords::block_to_section(volume.min_block_z);
-            AquiferSampler::Aquifer(WorldAquiferSampler::new(
+            AquiferSampler::Aquifer(Box::new(WorldAquiferSampler::new(
                 section_x,
                 section_z,
                 &random_config.aquifer_random_deriver,
                 generation_shape.min_y,
                 generation_shape.height,
                 level_sampler,
-            ))
+            )))
         } else {
             AquiferSampler::SeaLevel(SeaLevelAquiferSampler::new(level_sampler))
         };
@@ -182,6 +182,35 @@ impl<'a> ChunkNoiseGenerator<'a> {
             volume,
             ore_veins,
             router,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn ore_veins_enabled(&self) -> bool {
+        self.ore_veins
+    }
+
+    /// Returns the exclusive Y threshold above which non-positive density cells
+    /// are guaranteed to be air without invoking aquifer neighbor search.
+    #[inline]
+    pub fn air_skip_above_y(
+        &mut self,
+        height_estimator: &mut SurfaceHeightEstimateSampler,
+    ) -> Option<i32> {
+        if self.ore_veins {
+            return None;
+        }
+        match self.state_sampler.samplers.first_mut()? {
+            BlockStateSampler::Aquifer(AquiferSampler::Aquifer(aquifer)) => {
+                let (skip_y, air_above_y) = aquifer.ensure_skip_sampling_above_y(height_estimator);
+                // `apply_internal` checks `sample_y > skip_y` and `fluid.get_block(y) == AIR`
+                // whenever `y >= air_above_y`, so `sample_y > skip_y.max(air_above_y - 1)` is air.
+                Some(skip_y.max(air_above_y.saturating_sub(1)))
+            }
+            BlockStateSampler::Aquifer(AquiferSampler::SeaLevel(_)) | BlockStateSampler::Ore(_) => {
+                None
+            }
         }
     }
 
@@ -237,7 +266,7 @@ impl<'a> ChunkNoiseGenerator<'a> {
     pub fn into_aquifer(self) -> Option<Box<WorldAquiferSampler>> {
         for sampler in self.state_sampler.samplers {
             if let BlockStateSampler::Aquifer(AquiferSampler::Aquifer(aquifer)) = sampler {
-                return Some(Box::new(aquifer));
+                return Some(aquifer);
             }
         }
         None

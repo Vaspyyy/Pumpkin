@@ -1,5 +1,41 @@
 # AGENTS.md
 
+## Personal Fork Rules (Read First)
+
+This repository is a **personal high-performance fork of Pumpkin**, NOT targeting upstream pull requests. Upstream scope restrictions do not apply when a cleaner or faster architecture exists, **except**:
+1. **100% vanilla gameplay and worldgen parity is required** (verify with `pumpkin-world` parity tests and built-in GameTests).
+2. **Never open pull requests** against upstream (or any repo) autonomously.
+3. **Commit freely without asking** once a milestone/phase is verified, unless user input or manual in-game testing is needed first.
+
+### Hardware & Performance Philosophy
+- **Target machine:** 16 logical CPUs (AMD Zen with `avx2`, `fma`, `aes`, `vaes`), **64 GB DDR4**.
+- **RAM is abundant:** Freely trade memory for CPU throughput, zero-allocation TLS scratch pools, LUTs, and large caches (e.g., `encoded_chunk_cache` retains up to `32,768` entries).
+- **Measure everything:** Use the built-in profiler crate (`crates/pumpkin-profiler/`) and the 9-scenario benchmark + micro-benchmark harness (`tools/pumpkin-prof-suite/`). Historical A/B logs and architecture notes live in `PERFORMANCE_OVERHAUL_CHECKLIST.md`.
+  - Fast A/B profiling build: `cargo build --profile prof-fast -p pumpkin-prof-suite`
+  - Run suite: `./target/prof-fast/pumpkin-prof-suite --out <dir>`
+  - Production server build for this PC: `RUSTFLAGS="-C target-cpu=native" cargo build --release -p pumpkin`
+  - Built-in GameTests: `cargo run --bin pumpkin -- --tests "pumpkin:redstone_*"` (always run from a scratch directory so world files stay out of the repo)
+
+### Diverged Engine Subsystems (~3% of repo; keep ours during merges)
+Only ~99 files out of ~3,200 diverge from upstream, isolated to these core subsystems:
+- **Profiler & harness:** `crates/pumpkin-profiler/`, `tools/pumpkin-prof-suite/`, `crates/pumpkin-core/src/command/commands/{perf,profiler}.rs`
+- **Entity islands, spatial index & AI:** `crates/pumpkin-core/src/entity/` (incremental `EntityIndex`, parallel audited islands, pooled collision/brain scratch)
+- **Worldgen (noise, aquifers, surface, structures):** `crates/pumpkin-world/src/generation/`, `crates/pumpkin-util/src/noise/` (flat density buffers, AVX2/FMA noise, pooled scratch, fast structure refs)
+- **Starlight-style lighting:** `crates/pumpkin-world/src/lighting/{props,engine,runtime}.rs`
+- **Lazy-tombstone SWAR `BlockPalette` & Zero-DOM I/O:** `crates/pumpkin-world/src/chunk/palette.rs`, `crates/pumpkin-world/src/chunk/format/{anvil_stream,mod}.rs`, `crates/pumpkin-core/src/net/java/chunk_data/v1_18.rs` (default storage is `ChunkConfig::Pump`)
+- **Networking, VAES crypto, `libdeflate` & chunk-indexed `EntityTracker`:** `crates/pumpkin-protocol/src/{crypto,deflate,lib,java/*}.rs`, `crates/pumpkin-core/src/world/entity_tracker.rs`, `crates/pumpkin-core/src/net/java/mod.rs`
+- **Alternate Current redstone dust:** `crates/pumpkin-core/src/block/blocks/redstone/{alternate_current,redstone_wire,mod}.rs`
+
+### Upstream Sync Policy
+- **Cadence:** Sync with `upstream/master` on **every Minecraft version bump** (mandatory, since Pumpkin targets one Java protocol at a time) and roughly **every 2–4 weeks** (or whenever a survival feature/bugfix you want lands). Don't chase daily commits.
+- **Method:** Always use `git fetch upstream && git merge upstream/master` — **never rebase** the fork history.
+- **Conflict resolution:**
+  - The untouched ~97% (mobs, blocks, items, recipes, commands, advancements, `pumpkin-data`, packets) should merge cleanly — take upstream.
+  - Inside our diverged engine files (`lighting/{engine,runtime}.rs`, `palette.rs`, `anvil_stream.rs`, `entity_tracker.rs`, `alternate_current.rs`, `crypto.rs`, `deflate.rs`), **keep our implementation** while porting any genuine upstream gameplay/protocol additions (e.g., new NBT chunk root tags in future MC versions -> add to `anvil_stream.rs`; new mobs -> audit for `has_audited_tick()` if they should tick in parallel).
+  - After every upstream merge, run `cargo clippy --all-targets`, relevant unit/GameTests, and `./target/prof-fast/pumpkin-prof-suite` to catch any performance or allocation regressions immediately.
+
+---
+
 Notes for coding agents working on Pumpkin. Humans are welcome to read it too. [CONTRIBUTING.md](CONTRIBUTING.md) still applies. If a maintainer or the person you're working for tells you something different from this file, do what they say, with one exception: agents never open pull requests, even when asked. See the last section.
 
 ## What Pumpkin is

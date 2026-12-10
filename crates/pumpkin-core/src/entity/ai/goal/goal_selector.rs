@@ -1,156 +1,415 @@
 use crate::entity::ai::goal::{Controls, Goal, GoalReach, PrioritizedGoal};
 use crate::entity::mob::Mob;
-use crossbeam::atomic::AtomicCell;
 use std::any::TypeId;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BorrowKind {
-    Callback,
-    Reach,
-}
-
-struct GoalSlot {
-    value: Option<PrioritizedGoal>,
-    borrowed: Option<BorrowKind>,
-}
-
-struct RegisteredGoal {
+struct GoalEntry {
+    id: u64,
     type_id: TypeId,
     priority: u8,
-    registered: AtomicBool,
-    running: AtomicBool,
-    controls: AtomicCell<Controls>,
-    goal: Mutex<GoalSlot>,
-    available: Condvar,
+    controls: u8,
+    running: bool,
+    goal: PrioritizedGoal,
 }
 
-struct BorrowedGoal<'a> {
-    entry: &'a RegisteredGoal,
-    value: Option<PrioritizedGoal>,
+enum PendingOp {
+    Add(GoalEntry),
+    RemoveByType(TypeId),
+    Clear,
 }
 
-impl Drop for BorrowedGoal<'_> {
-    fn drop(&mut self) {
-        let mut slot = self
-            .entry
-            .goal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.value = self.value.take();
-        slot.borrowed = None;
-        self.entry.available.notify_all();
+struct SelectorState {
+    next_id: u64,
+    /// Flat inline goal slots. Moved onto the ticking thread's stack for the
+    /// duration of `tick`/`tick_goals` so callbacks execute with zero per-goal
+    /// locks, zero `Arc` refcounts, and zero `Condvar` wakes.
+    entries: Vec<Option<GoalEntry>>,
+    /// Entry ID currently owning each of the 4 control bits (0 = unowned).
+    control_owners: [u64; 4],
+    /// Currently running goal `TypeId`s so `is_running::<G>()` remains exact
+    /// even when queried re-entrantly from inside a goal callback.
+    running_types: Vec<(u64, TypeId)>,
+    in_tick: bool,
+    in_reach: bool,
+    reach_cleared: bool,
+    /// Deferred mutations queued while `in_tick` is true (re-entrant or concurrent).
+    pending_ops: Vec<PendingOp>,
+    /// Number of threads waiting on `state_cv` (0 in normal gameplay).
+    waiters: u32,
+}
+
+impl Default for SelectorState {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            entries: Vec::new(),
+            control_owners: [0; 4],
+            running_types: Vec::new(),
+            in_tick: false,
+            in_reach: false,
+            reach_cleared: false,
+            pending_ops: Vec::new(),
+            waiters: 0,
+        }
     }
 }
 
-impl RegisteredGoal {
-    fn is_running(&self) -> bool {
-        self.registered.load(Relaxed) && self.running.load(Relaxed)
+impl SelectorState {
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
     }
 
-    fn borrow(&self, kind: BorrowKind) -> Option<BorrowedGoal<'_>> {
-        let mut slot = if kind == BorrowKind::Reach {
-            match self.goal.try_lock() {
-                Ok(slot) => slot,
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
-                Err(TryLockError::WouldBlock) => return None,
+    fn set_running_type(&mut self, id: u64, type_id: TypeId, running: bool) {
+        if running {
+            if !self.running_types.iter().any(|&(eid, _)| eid == id) {
+                self.running_types.push((id, type_id));
             }
         } else {
-            self.goal
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        };
-        while slot.borrowed.is_some() {
-            if kind == BorrowKind::Reach {
-                return None;
-            }
-            slot = self
-                .available
-                .wait(slot)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.running_types.retain(|&(eid, _)| eid != id);
         }
-        if !self.registered.load(Relaxed) {
+    }
+}
+
+/// Flat single-lock goal scheduler with lock-free empty fast-exit, lock-free
+/// disabled control bitmask, and deferred re-entrant mutation handling.
+pub struct GoalSelector {
+    state: Mutex<SelectorState>,
+    state_cv: Condvar,
+    /// Bitmask of disabled [`Controls`] bits (bits 0..4). Lock-free read/write.
+    disabled_controls: AtomicU8,
+    /// Approximate live goal count for O(1) lock-free empty checks.
+    goal_count: AtomicU32,
+    /// Number of currently running goals for O(1) lock-free `is_running` fast-exit.
+    running_count: AtomicU32,
+    /// Set whenever a re-entrant or concurrent mutation is queued while `in_tick`.
+    has_pending_ops: AtomicBool,
+}
+
+impl Default for GoalSelector {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(SelectorState::default()),
+            state_cv: Condvar::new(),
+            disabled_controls: AtomicU8::new(0),
+            goal_count: AtomicU32::new(0),
+            running_count: AtomicU32::new(0),
+            has_pending_ops: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Local checkout of [`GoalSelector`] state for the duration of one `tick` or `tick_goals`.
+/// Restores state back into `GoalSelector::state` on normal completion or unwind.
+struct TickCheckout<'a> {
+    selector: &'a GoalSelector,
+    entries: Vec<Option<GoalEntry>>,
+    control_owners: [u64; 4],
+    deferred_adds: Vec<GoalEntry>,
+    any_removed: bool,
+    completed: bool,
+}
+
+impl Drop for TickCheckout<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        // Unwind path: restore whatever remains so the selector never loses ownership.
+        if self.any_removed {
+            self.entries.retain(Option::is_some);
+        }
+        for added in self.deferred_adds.drain(..) {
+            self.entries.push(Some(added));
+        }
+        let mut state = self.selector.lock_state();
+        state.entries = std::mem::take(&mut self.entries);
+        state.control_owners = self.control_owners;
+        state.in_tick = false;
+        self.selector
+            .goal_count
+            .store(state.entries.len() as u32, Release);
+        if state.waiters > 0 {
+            self.selector.state_cv.notify_all();
+        }
+    }
+}
+
+impl TickCheckout<'_> {
+    fn finish(mut self, mob: &dyn Mob) {
+        // Drain any pending ops that arrived just before checkin so concurrent
+        // `clear()` / `add_goal()` calls finish cleanly.
+        loop {
+            if self.selector.has_pending_ops.load(Acquire) {
+                self.drain_pending_ops(mob);
+            }
+            let mut state = self.selector.lock_state();
+            if !state.pending_ops.is_empty() {
+                drop(state);
+                self.drain_pending_ops(mob);
+                continue;
+            }
+            if self.any_removed {
+                self.entries.retain(Option::is_some);
+            }
+            for added in self.deferred_adds.drain(..) {
+                self.entries.push(Some(added));
+            }
+            let live_count = self.entries.len() as u32;
+            state.entries = std::mem::take(&mut self.entries);
+            state.control_owners = self.control_owners;
+            state.in_tick = false;
+            self.selector.goal_count.store(live_count, Release);
+            if state.waiters > 0 {
+                self.selector.state_cv.notify_all();
+            }
+            self.completed = true;
+            return;
+        }
+    }
+
+    #[inline]
+    fn check_pending(&mut self, mob: &dyn Mob) {
+        mob.get_mob_entity().process_navigation_updates();
+        if self.selector.has_pending_ops.load(Acquire) {
+            self.drain_pending_ops(mob);
+        }
+    }
+
+    #[cold]
+    fn drain_pending_ops(&mut self, mob: &dyn Mob) {
+        loop {
+            let ops = {
+                let mut state = self.selector.lock_state();
+                self.selector.has_pending_ops.store(false, Release);
+                if state.pending_ops.is_empty() {
+                    return;
+                }
+                std::mem::take(&mut state.pending_ops)
+            };
+            let mut to_stop: Vec<GoalEntry> = Vec::new();
+            for op in ops {
+                match op {
+                    PendingOp::Add(entry) => {
+                        self.deferred_adds.push(entry);
+                    }
+                    PendingOp::RemoveByType(type_id) => {
+                        for slot in &mut self.entries {
+                            if slot.as_ref().is_some_and(|e| e.type_id == type_id)
+                                && let Some(entry) = slot.take()
+                            {
+                                self.any_removed = true;
+                                for owner in &mut self.control_owners {
+                                    if *owner == entry.id {
+                                        *owner = 0;
+                                    }
+                                }
+                                if entry.running {
+                                    self.selector.record_running(entry.id, entry.type_id, false);
+                                    to_stop.push(entry);
+                                }
+                            }
+                        }
+                        self.deferred_adds.retain(|e| e.type_id != type_id);
+                    }
+                    PendingOp::Clear => {
+                        for slot in &mut self.entries {
+                            if let Some(entry) = slot.take() {
+                                self.any_removed = true;
+                                if entry.running {
+                                    self.selector.record_running(entry.id, entry.type_id, false);
+                                    to_stop.push(entry);
+                                }
+                            }
+                        }
+                        self.control_owners = [0; 4];
+                        self.deferred_adds.clear();
+                    }
+                }
+            }
+            for mut entry in to_stop {
+                entry.running = false;
+                entry.goal.stop(mob);
+            }
+        }
+    }
+
+    fn find_entry_index_by_id(&self, id: u64) -> Option<usize> {
+        if id == 0 {
             return None;
         }
-        let value = slot.value.take()?;
-        slot.borrowed = Some(kind);
-        Some(BorrowedGoal {
-            entry: self,
-            value: Some(value),
-        })
+        self.entries
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|e| e.id == id))
     }
 
-    fn finish_retirement(&self, mob: &dyn Mob) {
-        let mut slot = self
-            .goal
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            match slot.borrowed {
-                // The gameplay callback completes its own stop after returning.
-                Some(BorrowKind::Callback) => return,
-                // Reporting must not invoke gameplay callbacks, including stop.
-                Some(BorrowKind::Reach) => {
-                    slot = self
-                        .available
-                        .wait(slot)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn is_candidate(&self, idx: usize) -> bool {
+        let Some(entry) = self.entries[idx].as_ref() else {
+            return false;
+        };
+        if entry.running {
+            return false;
+        }
+        let disabled = self.selector.disabled_controls.load(Relaxed);
+        (entry.controls & disabled) == 0
+    }
+
+    fn can_replace_all(&mut self, idx: usize, mob: &dyn Mob) -> bool {
+        if !self.is_candidate(idx) {
+            return false;
+        }
+        let (entry_priority, entry_controls) = {
+            let Some(entry) = self.entries[idx].as_ref() else {
+                return false;
+            };
+            (entry.priority, entry.controls)
+        };
+        if entry_controls == 0 {
+            return true;
+        }
+        for control in Controls::ITER {
+            if (entry_controls & control.bits()) == 0 {
+                continue;
+            }
+            let owner_id = self.control_owners[control.idx()];
+            if owner_id == 0 {
+                continue;
+            }
+            let Some(owner_idx) = self.find_entry_index_by_id(owner_id) else {
+                continue;
+            };
+            let (owner_priority, can_stop) = {
+                let Some(owner) = self.entries[owner_idx].as_ref() else {
+                    continue;
+                };
+                if owner.priority <= entry_priority {
+                    return false;
                 }
-                None => break,
+                pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::GoalSelectorCalls);
+                (owner.priority, owner.goal.can_stop())
+            };
+            let _ = owner_priority;
+            self.check_pending(mob);
+            if !self.is_candidate(idx) {
+                return false;
+            }
+            if self.control_owners[control.idx()] == owner_id && !can_stop {
+                return false;
             }
         }
-        let retired = slot.value.take();
-        drop(slot);
-        if let Some(mut goal) = retired {
-            goal.stop(mob);
-        }
+        true
     }
-}
 
-#[derive(Default)]
-struct GoalRegistry {
-    goals_by_control: [Option<Arc<RegisteredGoal>>; 4],
-    #[expect(
-        clippy::rc_buffer,
-        reason = "Arc::make_mut grows and retains registrations in place."
-    )]
-    goals: Arc<Vec<Arc<RegisteredGoal>>>,
-    disabled_controls: Arc<AtomicCell<Controls>>,
-}
+    fn stop_entry(&mut self, idx: usize, mob: &dyn Mob) {
+        let Some(entry) = self.entries[idx].as_mut() else {
+            return;
+        };
+        if !entry.running {
+            return;
+        }
+        let id = entry.id;
+        let type_id = entry.type_id;
+        entry.running = false;
+        self.selector.record_running(id, type_id, false);
+        pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::GoalSelectorCalls);
+        entry.goal.stop(mob);
+        entry.controls = entry.goal.controls().bits();
+        entry.running = entry.goal.running;
+        self.check_pending(mob);
+    }
 
-impl GoalRegistry {
-    fn release_controls(&mut self, keep: impl Fn(&RegisteredGoal) -> bool) {
-        for owner in &mut self.goals_by_control {
-            if owner.as_ref().is_some_and(|entry| !keep(entry)) {
-                *owner = None;
+    fn tick_running(&mut self, mob: &dyn Mob, tick_all: bool) {
+        for idx in 0..self.entries.len() {
+            let should_tick = self.entries[idx].as_ref().is_some_and(|e| {
+                e.running && e.goal.running && (tick_all || e.goal.should_run_every_tick())
+            });
+            if !should_tick {
+                continue;
             }
+            if let Some(entry) = self.entries[idx].as_mut() {
+                pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::GoalSelectorCalls);
+                entry.goal.tick(mob);
+                entry.controls = entry.goal.controls().bits();
+                let now_running = entry.goal.running;
+                if now_running != entry.running {
+                    let id = entry.id;
+                    let type_id = entry.type_id;
+                    entry.running = now_running;
+                    self.selector.record_running(id, type_id, now_running);
+                }
+            }
+            self.check_pending(mob);
         }
     }
-}
-
-/// Owns registrations and completes lifecycle callbacks outside the registry lock.
-#[derive(Default)]
-pub struct GoalSelector {
-    registry: Mutex<GoalRegistry>,
-    execution: Mutex<()>,
 }
 
 impl GoalSelector {
+    fn lock_state(&self) -> MutexGuard<'_, SelectorState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record_running(&self, id: u64, type_id: TypeId, running: bool) {
+        let mut state = self.lock_state();
+        state.set_running_type(id, type_id, running);
+        self.running_count
+            .store(state.running_types.len() as u32, Release);
+    }
+
+    fn checkout_for_tick(&self) -> Option<TickCheckout<'_>> {
+        let mut state = self.lock_state();
+        while state.in_tick || state.in_reach {
+            state.waiters += 1;
+            state = self
+                .state_cv
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.waiters -= 1;
+        }
+        if state.entries.is_empty() && state.pending_ops.is_empty() {
+            return None;
+        }
+        let entries = std::mem::take(&mut state.entries);
+        let control_owners = state.control_owners;
+        state.in_tick = true;
+        drop(state);
+        Some(TickCheckout {
+            selector: self,
+            entries,
+            control_owners,
+            deferred_adds: Vec::new(),
+            any_removed: false,
+            completed: false,
+        })
+    }
+
     pub fn add_goal<G: Goal + 'static>(&self, priority: u8, goal: Box<G>) {
         let goal = PrioritizedGoal::new(TypeId::of::<G>(), priority, goal);
-        Arc::make_mut(&mut Self::lock(self).goals).push(Arc::new(RegisteredGoal {
+        let controls = goal.controls().bits();
+        let mut state = self.lock_state();
+        let id = state.alloc_id();
+        let entry = GoalEntry {
+            id,
             type_id: goal.type_id,
             priority,
-            registered: AtomicBool::new(true),
-            running: AtomicBool::new(false),
-            controls: AtomicCell::new(goal.controls()),
-            goal: Mutex::new(GoalSlot {
-                value: Some(goal),
-                borrowed: None,
-            }),
-            available: Condvar::new(),
-        }));
+            controls,
+            running: false,
+            goal,
+        };
+        if state.in_tick {
+            state.pending_ops.push(PendingOp::Add(entry));
+            self.has_pending_ops.store(true, Release);
+            self.goal_count.fetch_add(1, Release);
+        } else {
+            state.entries.push(Some(entry));
+            self.goal_count.store(state.entries.len() as u32, Release);
+        }
     }
 
     pub fn remove_goal<G: Goal + 'static>(&self, mob: &dyn Mob) {
@@ -158,55 +417,88 @@ impl GoalSelector {
     }
 
     pub fn remove_goal_by_type_id(&self, type_id: TypeId, mob: &dyn Mob) {
-        for entry in self.retire_matching(|entry| entry.type_id == type_id) {
-            entry.finish_retirement(mob);
+        let mut state = self.lock_state();
+        if state.in_tick {
+            state.pending_ops.push(PendingOp::RemoveByType(type_id));
+            self.has_pending_ops.store(true, Release);
+            return;
+        }
+        if state.in_reach {
+            state.reach_cleared = true;
+            state.waiters += 1;
+            while state.in_reach {
+                state = self
+                    .state_cv
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            state.waiters -= 1;
+        }
+        let mut retired = Vec::new();
+        state.entries.retain_mut(|slot| {
+            if slot.as_ref().is_some_and(|e| e.type_id == type_id) {
+                if let Some(entry) = slot.take() {
+                    retired.push(entry);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for entry in &retired {
+            for owner in &mut state.control_owners {
+                if *owner == entry.id {
+                    *owner = 0;
+                }
+            }
+            if entry.running {
+                state.set_running_type(entry.id, entry.type_id, false);
+            }
+        }
+        self.goal_count.store(state.entries.len() as u32, Release);
+        self.running_count
+            .store(state.running_types.len() as u32, Release);
+        drop(state);
+        for mut entry in retired {
+            if entry.running {
+                entry.goal.stop(mob);
+            }
         }
     }
 
     pub fn clear(&self, mob: &dyn Mob) {
-        for entry in self.retire_matching(|_| true) {
-            entry.finish_retirement(mob);
+        let mut state = self.lock_state();
+        if state.in_tick {
+            state.pending_ops.push(PendingOp::Clear);
+            self.has_pending_ops.store(true, Release);
+            self.goal_count.store(0, Release);
+            return;
         }
-    }
-
-    fn retire_matching(
-        &self,
-        mut matches: impl FnMut(&RegisteredGoal) -> bool,
-    ) -> Vec<Arc<RegisteredGoal>> {
-        let mut registry = Self::lock(self);
-        let mut retired = Vec::new();
-        Arc::make_mut(&mut registry.goals).retain(|entry| {
-            if !matches(entry) {
-                return true;
+        if state.in_reach {
+            state.reach_cleared = true;
+            // Report empty immediately while waiting for `tick_reach` to finish,
+            // then stop retired goals on this removing thread.
+            self.goal_count.store(0, Release);
+            state.waiters += 1;
+            while state.in_reach {
+                state = self
+                    .state_cv
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            entry.registered.store(false, Relaxed);
-            entry.running.store(false, Relaxed);
-            retired.push(entry.clone());
-            false
-        });
-        registry.release_controls(|entry| entry.registered.load(Relaxed));
-        retired
-    }
-
-    fn uses_any(controls: Controls, disabled: Controls) -> bool {
-        Controls::ITER
-            .into_iter()
-            .any(|control| controls.get(control) && disabled.get(control))
-    }
-
-    fn lock(selector: &Self) -> MutexGuard<'_, GoalRegistry> {
-        selector
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    #[expect(
-        clippy::rc_buffer,
-        reason = "Snapshots share the growable registration list."
-    )]
-    fn snapshot(selector: &Self) -> Arc<Vec<Arc<RegisteredGoal>>> {
-        Self::lock(selector).goals.clone()
+            state.waiters -= 1;
+        }
+        let retired = std::mem::take(&mut state.entries);
+        state.control_owners = [0; 4];
+        state.running_types.clear();
+        self.goal_count.store(0, Release);
+        self.running_count.store(0, Release);
+        drop(state);
+        for mut entry in retired.into_iter().flatten() {
+            if entry.running {
+                entry.goal.stop(mob);
+            }
+        }
     }
 
     /// Adds the reach of every registered goal; `None` if one is unaudited or busy.
@@ -215,210 +507,210 @@ impl GoalSelector {
         mob: &dyn Mob,
         reach: &mut GoalReach,
     ) -> Option<()> {
-        for entry in Self::snapshot(selector).iter() {
-            if !entry.registered.load(Relaxed) {
-                continue;
-            }
-            let borrowed = entry.borrow(BorrowKind::Reach)?;
-            let goal = borrowed.value.as_ref()?;
-            let report = goal.tick_reach(mob, goal.running);
-            drop(borrowed);
-            if !entry.registered.load(Relaxed) {
+        if selector.goal_count.load(Acquire) == 0 {
+            return Some(());
+        }
+        let entries = {
+            let mut state = selector.lock_state();
+            if state.in_tick || state.in_reach {
                 return None;
             }
-            reach.add(report?);
-        }
-        Some(())
-    }
-
-    fn candidate(entry: &RegisteredGoal, disabled: Controls) -> bool {
-        entry.registered.load(Relaxed)
-            && !entry.running.load(Relaxed)
-            && !Self::uses_any(entry.controls.load(), disabled)
-    }
-
-    // Retiring a borrowed goal removes its registration immediately. Only that
-    // goal's stop waits for its current callback; other stops remain synchronous.
-    fn call<R>(
-        selector: &Self,
-        entry: &RegisteredGoal,
-        mob: &dyn Mob,
-        running: Option<bool>,
-        callback: impl FnOnce(&mut PrioritizedGoal) -> R,
-    ) -> Option<R> {
-        let Some(mut borrowed) = entry.borrow(BorrowKind::Callback) else {
-            if !entry.registered.load(Relaxed) {
-                entry.finish_retirement(mob);
-            }
-            return None;
+            state.in_reach = true;
+            state.reach_cleared = false;
+            std::mem::take(&mut state.entries)
         };
-        let eligible = entry.registered.load(Relaxed)
-            && match running {
-                Some(true) => {
-                    let state = Self::lock(selector);
-                    Self::candidate(entry, state.disabled_controls.load())
-                        && Controls::ITER.into_iter().all(|control| {
-                            !entry.controls.load().get(control)
-                                || state.goals_by_control[control.idx()]
-                                    .as_ref()
-                                    .is_some_and(|owner| std::ptr::eq(owner.as_ref(), entry))
-                        })
-                }
-                Some(false) => entry.running.load(Relaxed),
-                None => true,
+        let mut result = Some(());
+        for entry in entries.iter().flatten() {
+            let Some(report) = entry.goal.tick_reach(mob, entry.goal.running) else {
+                result = None;
+                break;
             };
-        let result = if eligible {
-            borrowed.value.as_mut().map(|goal| {
-                if let Some(running) = running {
-                    entry.running.store(running, Relaxed);
-                }
-                let result = callback(goal);
-                entry.controls.store(goal.controls());
-                entry.running.store(goal.running, Relaxed);
-                result
-            })
-        } else {
-            None
-        };
-        drop(borrowed);
-        mob.get_mob_entity().process_navigation_updates();
-        if !entry.registered.load(Relaxed) {
-            entry.finish_retirement(mob);
-            return None;
+            reach.add(report);
         }
-        result
-    }
-
-    fn can_replace_all(selector: &Self, entry: &RegisteredGoal, mob: &dyn Mob) -> bool {
-        for control in Controls::ITER {
-            let owner = {
-                let state = Self::lock(selector);
-                if !Self::candidate(entry, state.disabled_controls.load()) {
-                    return false;
-                }
-                if !entry.controls.load().get(control) {
-                    continue;
-                }
-                state.goals_by_control[control.idx()].clone()
-            };
-            if let Some(owner) = owner {
-                if owner.priority <= entry.priority {
-                    return false;
-                }
-                let can_stop = Self::call(selector, &owner, mob, None, |goal| goal.can_stop());
-                let state = Self::lock(selector);
-                if !Self::candidate(entry, state.disabled_controls.load()) {
-                    return false;
-                }
-                if state.goals_by_control[control.idx()]
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &owner))
-                    && can_stop != Some(true)
-                {
-                    return false;
-                }
-            }
+        let mut state = selector.lock_state();
+        let cleared = state.reach_cleared;
+        state.entries = entries;
+        state.in_reach = false;
+        if state.waiters > 0 {
+            selector.state_cv.notify_all();
         }
-        true
+        drop(state);
+        if cleared { None } else { result }
     }
 
     /// Runs one selector pass. Scheduler entry points must not be called from callbacks.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "three-phase goal tick keeps stop/start/tick sequence contiguous"
+    )]
     pub(in crate::entity) fn tick(selector: &Self, mob: &dyn Mob) {
-        let disabled = Self::lock(selector).disabled_controls.clone();
-        let _execution = selector
-            .execution
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entries = Self::snapshot(selector);
-        for entry in entries.iter() {
-            if entry.is_running()
-                && (Self::uses_any(entry.controls.load(), disabled.load())
-                    || Self::call(selector, entry, mob, None, |goal| goal.should_continue(mob))
-                        == Some(false))
-            {
-                Self::call(selector, entry, mob, Some(false), |goal| goal.stop(mob));
+        if selector.goal_count.load(Relaxed) == 0 && !selector.has_pending_ops.load(Acquire) {
+            return;
+        }
+        let Some(mut checkout) = selector.checkout_for_tick() else {
+            return;
+        };
+        checkout.check_pending(mob);
+
+        // Phase 1: stop running goals whose controls were disabled or that can no longer continue.
+        for idx in 0..checkout.entries.len() {
+            let (is_running, controls) = match checkout.entries[idx].as_ref() {
+                Some(entry) => (entry.running, entry.controls),
+                None => continue,
+            };
+            if !is_running {
+                continue;
+            }
+            let disabled = selector.disabled_controls.load(Relaxed);
+            let should_stop = if (controls & disabled) != 0 {
+                true
+            } else {
+                let keep = if let Some(entry) = checkout.entries[idx].as_mut() {
+                    pumpkin_profiler::profile_count!(
+                        pumpkin_profiler::CounterId::GoalSelectorCalls
+                    );
+                    let keep = entry.goal.should_continue(mob);
+                    entry.controls = entry.goal.controls().bits();
+                    keep
+                } else {
+                    true
+                };
+                checkout.check_pending(mob);
+                !keep
+            };
+            if should_stop {
+                checkout.stop_entry(idx, mob);
             }
         }
-        Self::lock(selector).release_controls(RegisteredGoal::is_running);
-        let entries = Self::snapshot(selector);
-        for entry in entries.iter() {
-            if !entry.registered.load(Relaxed) || entry.running.load(Relaxed) {
+
+        // Release controls whose owners are no longer running (or were removed).
+        for owner in &mut checkout.control_owners {
+            let id = *owner;
+            if id == 0 {
                 continue;
             }
-            if !Self::can_replace_all(selector, entry, mob)
-                || Self::call(selector, entry, mob, None, |goal| goal.can_start(mob)) != Some(true)
-                || !Self::can_replace_all(selector, entry, mob)
-            {
+            let still_running = checkout
+                .entries
+                .iter()
+                .flatten()
+                .any(|e| e.id == id && e.running);
+            if !still_running {
+                *owner = 0;
+            }
+        }
+
+        // Phase 2: start eligible idle goals that can displace lower-priority owners.
+        for idx in 0..checkout.entries.len() {
+            if !checkout.is_candidate(idx) {
                 continue;
             }
-            for control in Controls::ITER {
-                let owner = {
-                    let state = Self::lock(selector);
-                    if !Self::candidate(entry, state.disabled_controls.load()) {
+            if !checkout.can_replace_all(idx, mob) {
+                continue;
+            }
+            let wants_start = if let Some(entry) = checkout.entries[idx].as_mut() {
+                pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::GoalSelectorCalls);
+                let ok = entry.goal.can_start(mob);
+                entry.controls = entry.goal.controls().bits();
+                ok
+            } else {
+                false
+            };
+            checkout.check_pending(mob);
+            if !wants_start || !checkout.can_replace_all(idx, mob) {
+                continue;
+            }
+
+            let entry_controls = match checkout.entries[idx].as_ref() {
+                Some(entry) => entry.controls,
+                None => continue,
+            };
+
+            // Displace owners of each control bit this goal uses. Note that displaced
+            // goals keep their *other* control bits locked for the rest of this pass,
+            // matching vanilla `GoalSelector.tick`.
+            if entry_controls != 0 {
+                for control in Controls::ITER {
+                    if !checkout.is_candidate(idx) {
                         break;
                     }
-                    if !entry.controls.load().get(control) {
+                    if (entry_controls & control.bits()) == 0 {
                         continue;
                     }
-                    state.goals_by_control[control.idx()].clone()
-                };
-                if let Some(owner) = owner {
-                    Self::call(selector, &owner, mob, Some(false), |goal| goal.stop(mob));
-                }
-            }
-            let can_start = {
-                let mut state = Self::lock(selector);
-                if Self::candidate(entry, state.disabled_controls.load()) {
-                    for control in Controls::ITER {
-                        if entry.controls.load().get(control) {
-                            state.goals_by_control[control.idx()] = Some(entry.clone());
-                        }
+                    let owner_id = checkout.control_owners[control.idx()];
+                    if let Some(owner_idx) = checkout.find_entry_index_by_id(owner_id) {
+                        checkout.stop_entry(owner_idx, mob);
                     }
-                    true
-                } else {
-                    false
                 }
-            };
-            if can_start {
-                Self::call(selector, entry, mob, Some(true), |goal| goal.start(mob));
             }
+
+            if !checkout.is_candidate(idx) {
+                continue;
+            }
+            let (entry_id, entry_type_id, current_controls) = match checkout.entries[idx].as_ref() {
+                Some(entry) => (entry.id, entry.type_id, entry.controls),
+                None => continue,
+            };
+            if current_controls != 0 {
+                for control in Controls::ITER {
+                    if (current_controls & control.bits()) != 0 {
+                        checkout.control_owners[control.idx()] = entry_id;
+                    }
+                }
+            }
+            if let Some(entry) = checkout.entries[idx].as_mut() {
+                entry.running = true;
+                selector.record_running(entry_id, entry_type_id, true);
+                pumpkin_profiler::profile_count!(pumpkin_profiler::CounterId::GoalSelectorCalls);
+                entry.goal.start(mob);
+                entry.controls = entry.goal.controls().bits();
+                let now_running = entry.goal.running;
+                if !now_running {
+                    entry.running = false;
+                    selector.record_running(entry_id, entry_type_id, false);
+                }
+            }
+            checkout.check_pending(mob);
         }
-        Self::tick_running(selector, mob, true);
+
+        // Phase 3: tick all running goals.
+        checkout.tick_running(mob, true);
+        checkout.finish(mob);
+        mob.get_mob_entity().process_navigation_updates();
     }
 
     pub(in crate::entity) fn tick_goals(selector: &Self, mob: &dyn Mob, tick_all: bool) {
-        let _execution = selector
-            .execution
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::tick_running(selector, mob, tick_all);
-    }
-
-    fn tick_running(selector: &Self, mob: &dyn Mob, tick_all: bool) {
-        let entries = Self::snapshot(selector);
-        for entry in entries.iter() {
-            if entry.is_running() {
-                Self::call(selector, entry, mob, None, |goal| {
-                    if goal.running && (tick_all || goal.should_run_every_tick()) {
-                        goal.tick(mob);
-                    }
-                });
-            }
+        if selector.running_count.load(Relaxed) == 0 && !selector.has_pending_ops.load(Acquire) {
+            return;
         }
+        let Some(mut checkout) = selector.checkout_for_tick() else {
+            return;
+        };
+        checkout.check_pending(mob);
+        checkout.tick_running(mob, tick_all);
+        checkout.finish(mob);
+        mob.get_mob_entity().process_navigation_updates();
     }
 
     /// Whether a registered goal of type `G` is running.
     pub fn is_running<G: Goal + 'static>(&self) -> bool {
+        if self.running_count.load(Acquire) == 0 {
+            return false;
+        }
         let type_id = TypeId::of::<G>();
-        Self::lock(self)
-            .goals
+        self.lock_state()
+            .running_types
             .iter()
-            .any(|entry| entry.type_id == type_id && entry.running.load(Relaxed))
+            .any(|&(_, tid)| tid == type_id)
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        Self::lock(self).goals.is_empty()
+        self.goal_count.load(Acquire) == 0
+    }
+
+    #[cfg(test)]
+    fn len_for_test(&self) -> usize {
+        self.goal_count.load(Acquire) as usize
     }
 
     pub fn disable_control(&self, control: Controls) {
@@ -430,14 +722,17 @@ impl GoalSelector {
     }
 
     pub fn set_control_enabled(&self, control: Controls, enabled: bool) {
-        let registry = Self::lock(self);
-        let mut disabled = registry.disabled_controls.load();
-        disabled.set(control, !enabled);
-        registry.disabled_controls.store(disabled);
+        if enabled {
+            self.disabled_controls.fetch_and(!control.bits(), Release);
+        } else {
+            self.disabled_controls.fetch_or(control.bits(), Release);
+        }
     }
 }
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use pumpkin_data::entity::EntityType;
@@ -604,7 +899,7 @@ mod tests {
         assert_eq!(other.starts.load(Ordering::Relaxed), 1);
         assert_eq!(other.ticks.load(Ordering::Relaxed), 0);
         assert_eq!(other.stops.load(Ordering::Relaxed), 1);
-        assert!(GoalSelector::lock(&mob.0.goals_selector).goals.is_empty());
+        assert!(mob.0.goals_selector.is_empty());
         Ok(())
     }
 
@@ -637,7 +932,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             ["tick", "return", "stop"]
         );
-        assert_eq!(GoalSelector::lock(&mob.0.goals_selector).goals.len(), 1);
+        assert_eq!(mob.0.goals_selector.len_for_test(), 1);
         Ok(())
     }
 
@@ -657,7 +952,7 @@ mod tests {
         assert_eq!(removed.starts.load(Ordering::Relaxed), 0);
         assert_eq!(removed.ticks.load(Ordering::Relaxed), 0);
         assert_eq!(other.ticks.load(Ordering::Relaxed), 1);
-        assert_eq!(GoalSelector::lock(&mob.0.goals_selector).goals.len(), 1);
+        assert_eq!(mob.0.goals_selector.len_for_test(), 1);
         Ok(())
     }
 
@@ -696,7 +991,7 @@ mod tests {
         assert_eq!(old.stops.load(Ordering::Relaxed), 1);
         assert_eq!(candidate.starts.load(Ordering::Relaxed), 0);
         assert_eq!(candidate.ticks.load(Ordering::Relaxed), 0);
-        assert!(GoalSelector::lock(&mob.0.goals_selector).goals.is_empty());
+        assert!(mob.0.goals_selector.is_empty());
         Ok(())
     }
 
@@ -712,7 +1007,7 @@ mod tests {
         world.level.shutdown().await;
 
         assert_eq!(candidate.starts.load(Ordering::Relaxed), 0);
-        assert_eq!(GoalSelector::lock(&mob.0.goals_selector).goals.len(), 1);
+        assert_eq!(mob.0.goals_selector.len_for_test(), 1);
         Ok(())
     }
 
@@ -777,37 +1072,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn rejected_callback_finishes_retirement_once() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let folder = tempfile::tempdir()?;
-        let (world, mob) = probe(&folder);
-        for running in [None, Some(false), Some(true)] {
-            let counts = Arc::new(Counts::default());
-            mob.0.add_goal(0, count_goal(counts.clone()));
-            mob.0.server_ai_step(&mob, &mob);
-            let entry = GoalSelector::lock(&mob.0.goals_selector).goals[0].clone();
-            let borrowed = entry
-                .borrow(BorrowKind::Callback)
-                .ok_or("goal was not available")?;
-            // Retire while the payload is borrowed, as when clear races callback entry.
-            mob.0.clear_ai_goals(&mob);
-            drop(borrowed);
-
-            let mut called = false;
-            GoalSelector::call(&mob.0.goals_selector, &entry, &mob, running, |_| {
-                called = true;
-            });
-            GoalSelector::call(&mob.0.goals_selector, &entry, &mob, running, |_| {
-                called = true;
-            });
-            assert!(!called);
-            assert_eq!(counts.stops.load(Ordering::Relaxed), 1);
-        }
-        world.level.shutdown().await;
-        Ok(())
-    }
-
     struct BlockingGoal {
         entered: std::sync::mpsc::Sender<()>,
         resume: Mutex<std::sync::mpsc::Receiver<()>>,
@@ -868,7 +1132,7 @@ mod tests {
             let clear = scope.spawn(|| mob.0.clear_ai_goals(&mob));
             let clear_thread = clear.thread().id();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !GoalSelector::lock(&mob.0.goals_selector).goals.is_empty() {
+            while !mob.0.goals_selector.is_empty() {
                 assert!(std::time::Instant::now() < deadline, "goal was not retired");
                 std::thread::yield_now();
             }

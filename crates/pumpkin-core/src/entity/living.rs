@@ -48,10 +48,9 @@ use pumpkin_data::data_component_impl::{
 use pumpkin_data::effect::StatusEffect;
 use pumpkin_data::entity::{EntityPose, EntityStatus, EntityType};
 use pumpkin_data::fluid::Fluid;
-use pumpkin_data::game_rules::{GameRule, GameRuleValue};
 use pumpkin_data::item_stack::{DamageResult, ItemStack};
 use pumpkin_data::sound::SoundCategory;
-use pumpkin_data::{Block, Enchantment};
+use pumpkin_data::{Block, BlockState, Enchantment};
 use pumpkin_data::{damage::DamageType, sound::Sound};
 use pumpkin_inventory::entity_equipment::EntityEquipment;
 use pumpkin_nbt::compound::NbtCompound;
@@ -107,7 +106,7 @@ pub struct LivingEntity {
     pub hidden_effects: std::sync::Mutex<FxHashMap<&'static StatusEffect, Vec<Effect>>>,
     pub entity_equipment: Arc<std::sync::Mutex<EntityEquipment>>,
     pub equipment_drop_chances: Arc<std::sync::Mutex<FxHashMap<EquipmentSlot, f32>>>,
-    pub movement_input: AtomicCell<Vector3<f64>>,
+    pub movement_input: crate::entity::atomic::AtomicVec3,
     speed: AtomicCell<f32>,
     pub equipment_slots: Arc<FxHashMap<usize, EquipmentSlot>>,
 
@@ -120,7 +119,7 @@ pub struct LivingEntity {
     pub climbing: AtomicBool,
 
     /// The position where the entity was last climbing, used for death messages
-    pub climbing_pos: AtomicCell<Option<BlockPos>>,
+    pub climbing_pos: crate::entity::atomic::AtomicOptBlockPos,
 
     last_hurt_by_mob: AtomicCell<Option<LastHurtByMob>>,
     last_hurt_by_mob_timestamp: AtomicI32,
@@ -137,7 +136,7 @@ pub struct LivingEntity {
     /// Tracks combat entries, assisted falls, kill credit, and death messages.
     pub combat_tracker: std::sync::Mutex<CombatTracker>,
 
-    pub last_hurt_by_player: AtomicCell<Option<Uuid>>,
+    pub last_hurt_by_player: crate::entity::atomic::AtomicOptUuid,
     pub last_hurt_by_player_memory_time: AtomicI32,
     pub no_action_time: AtomicI32,
 
@@ -145,10 +144,10 @@ pub struct LivingEntity {
     livings_flags: AtomicU8,
 
     /// The last block position the entity occupied, used to trigger location changed effects.
-    pub last_block_pos: AtomicCell<Option<BlockPos>>,
+    pub last_block_pos: crate::entity::atomic::AtomicOptBlockPos,
 
     /// Vanilla `currentImpulseImpactPos` (persisted as `current_explosion_impact_pos`).
-    pub current_impulse_impact_pos: AtomicCell<Option<Vector3<f64>>>,
+    pub current_impulse_impact_pos: crate::entity::atomic::AtomicOptVec3,
     /// Vanilla `currentImpulseContextResetGraceTime`.
     pub current_impulse_context_reset_grace_time: AtomicI32,
 
@@ -509,7 +508,7 @@ impl LivingEntity {
             discard_friction: AtomicBool::new(false),
             jumping_cooldown: AtomicU8::new(0),
             climbing: AtomicBool::new(false),
-            climbing_pos: AtomicCell::new(None),
+            climbing_pos: crate::entity::atomic::AtomicOptBlockPos::new(None),
             last_hurt_by_mob: AtomicCell::new(None),
             last_hurt_by_mob_timestamp: AtomicI32::new(0),
             last_damage_type: std::sync::Mutex::new(None),
@@ -518,14 +517,14 @@ impl LivingEntity {
             last_attacking_id: AtomicI32::new(0),
             last_attack_time: AtomicI32::new(0),
             combat_tracker: std::sync::Mutex::new(CombatTracker::new()),
-            last_hurt_by_player: AtomicCell::new(None),
+            last_hurt_by_player: crate::entity::atomic::AtomicOptUuid::new(None),
             last_hurt_by_player_memory_time: AtomicI32::new(0),
             no_action_time: AtomicI32::new(0),
-            movement_input: AtomicCell::new(Vector3::default()),
+            movement_input: crate::entity::atomic::AtomicVec3::new(Vector3::default()),
             speed: AtomicCell::new(0.0),
             water_movement_speed_multiplier,
-            last_block_pos: AtomicCell::new(None),
-            current_impulse_impact_pos: AtomicCell::new(None),
+            last_block_pos: crate::entity::atomic::AtomicOptBlockPos::new(None),
+            current_impulse_impact_pos: crate::entity::atomic::AtomicOptVec3::new(None),
             current_impulse_context_reset_grace_time: AtomicI32::new(0),
             auto_spin_attack_ticks: AtomicI32::new(0),
             auto_spin_attack_dmg: AtomicCell::new(0.0),
@@ -1364,6 +1363,7 @@ impl LivingEntity {
 
     /// Vanilla `refreshDirtyAttributes`: reports every attribute modified since the last refresh.
     fn refresh_dirty_attributes(&self, caller: &dyn EntityBase) {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::LivingRefreshAttributes);
         let updated: Vec<u8> = self
             .attributes
             .write()
@@ -2166,44 +2166,75 @@ impl LivingEntity {
     }
 
     pub(crate) fn push_entities(&self, dyn_self: &dyn EntityBase) {
+        thread_local! {
+            static PUSH_SCRATCH: std::cell::RefCell<Vec<Arc<dyn EntityBase>>> =
+                std::cell::RefCell::new(Vec::with_capacity(32));
+        }
+
+        struct PushScratchGuard(Vec<Arc<dyn EntityBase>>);
+        impl Drop for PushScratchGuard {
+            fn drop(&mut self) {
+                self.0.clear();
+                let buf = std::mem::take(&mut self.0);
+                let _ = PUSH_SCRATCH.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut()
+                        && buf.capacity() > slot.capacity()
+                    {
+                        *slot = buf;
+                    }
+                });
+            }
+        }
+
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::LivingPushEntities);
         if dyn_self.get_mob().is_some_and(|mob| !mob.pushes_entities()) {
             return;
         }
 
+        let mut pushable = PushScratchGuard(
+            PUSH_SCRATCH
+                .try_with(|cell| {
+                    cell.try_borrow_mut()
+                        .map(|mut slot| std::mem::take(&mut *slot))
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default(),
+        );
+
         let world = self.entity.world.load();
         let entity_bb = self.entity.bounding_box.load();
+        world.collect_all_at_box_excluding(&entity_bb, self.entity.entity_id, &mut pushable.0);
+        if pushable.0.is_empty() {
+            return;
+        }
+
+        let world_has_teams = world.scoreboard_has_teams.load(Relaxed);
+        let self_is_player = dyn_self.get_player().is_some();
         let mut own_team: Option<Option<crate::world::scoreboard::Team>> = None;
 
-        let pushable: Vec<Arc<dyn EntityBase>> = world
-            .get_all_at_box(&entity_bb)
-            .into_iter()
-            .filter(|entity| {
-                let entity_ref = entity.get_entity();
-                if entity_ref.entity_id == self.entity.entity_id
-                    || entity.is_spectator()
-                    || !entity.is_pushable()
-                {
-                    return false;
-                }
-                let own = own_team.get_or_insert_with(|| dyn_self.get_team());
-                is_allowed_by_team_rules(own.as_ref(), entity.get_team().as_ref())
-            })
-            .collect();
+        pushable.0.retain(|entity| {
+            if entity.is_spectator() || !entity.is_pushable() {
+                return false;
+            }
+            if !world_has_teams && !self_is_player && entity.get_player().is_none() {
+                return true;
+            }
+            let own = own_team.get_or_insert_with(|| dyn_self.get_team());
+            is_allowed_by_team_rules(own.as_ref(), entity.get_team().as_ref())
+        });
 
-        if pushable.is_empty() {
+        if pushable.0.is_empty() {
             return;
         }
 
         // Entity cramming check
-        let max_cramming = match world.get_game_rule(&GameRule::MaxEntityCramming) {
-            GameRuleValue::Int(value) => value,
-            GameRuleValue::Bool(_) => 0,
-        };
+        let max_cramming = world.level_info.load().game_rules.max_entity_cramming;
         if max_cramming > 0
-            && pushable.len() as i64 > max_cramming - 1
+            && pushable.0.len() as i64 > max_cramming - 1
             && rand::random::<u32>().is_multiple_of(4)
         {
             let count = pushable
+                .0
                 .iter()
                 .filter(|entity| !entity.is_passenger())
                 .count();
@@ -2212,8 +2243,8 @@ impl LivingEntity {
             }
         }
 
-        for entity in pushable {
-            let mob = dyn_self.get_mob();
+        let mob = dyn_self.get_mob();
+        for entity in pushable.0.drain(..) {
             if let Some(mob) = mob {
                 mob.do_push(&entity);
             }
@@ -2225,6 +2256,7 @@ impl LivingEntity {
 
     /// Vanilla `LivingEntity.travel`, without gliding yet. Returns the horizontal friction.
     fn travel(&self, caller: &dyn EntityBase) -> f64 {
+        pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::LivingTravel);
         let should_swim_in_fluids = caller.get_player().is_none_or(|player| !player.is_flying());
         let touching_water = self.entity.touching_water.load(SeqCst);
         let can_stand_on_fluid = || {
@@ -2530,7 +2562,11 @@ impl LivingEntity {
     pub fn on_climbable(&self) -> bool {
         let pos = self.entity.block_pos.load();
         let world = self.entity.world.load();
-        let (block, state_id) = world.get_block_and_state_id(&pos);
+        let state_id = world.get_block_state_id(&pos);
+        if state_id == Block::AIR.default_state.id || BlockState::from_id(state_id).is_air() {
+            return false;
+        }
+        let block = Block::from_state_id(state_id);
 
         if self.entity.fall_flying.load(Relaxed)
             && block.has_tag(&tag::Block::MINECRAFT_CAN_GLIDE_THROUGH)

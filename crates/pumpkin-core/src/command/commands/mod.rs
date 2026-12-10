@@ -54,6 +54,7 @@ mod playsound;
 mod plugin;
 mod plugins;
 mod posteffect;
+pub mod profiler;
 mod pumpkin;
 mod raid;
 mod random;
@@ -157,6 +158,7 @@ pub fn default_dispatcher(
     worldborder::register(&mut dispatcher, registry);
     particle::register(&mut dispatcher, registry);
     playsound::register(&mut dispatcher, registry);
+    profiler::register(&mut dispatcher, registry);
     fill::register(&mut dispatcher, registry);
     clear::register(&mut dispatcher, registry);
     pumpkin::register(&mut dispatcher, registry);

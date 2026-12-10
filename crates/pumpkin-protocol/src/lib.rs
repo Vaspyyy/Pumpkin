@@ -7,7 +7,6 @@ use std::{
     task::{Context, Poll},
 };
 
-use aes::cipher::BlockSizeUser;
 use bytes::Bytes;
 pub use codec::var_int::VarInt;
 use pumpkin_util::{
@@ -24,6 +23,8 @@ pub use crate::packet::{MultiVersionJavaPacket, Packet};
 
 pub mod bedrock;
 pub mod codec;
+pub mod crypto;
+pub mod deflate;
 pub mod java;
 pub mod packet;
 #[cfg(feature = "query")]
@@ -114,7 +115,7 @@ pub struct SoundEvent {
     pub range: Option<f32>,
 }
 
-type Aes128Cfb8Dec = cfb8::Decryptor<aes::Aes128>;
+pub use crate::crypto::{Aes128Cfb8Dec, Aes128Cfb8Enc};
 
 pub struct StreamDecryptor<R: AsyncRead + Unpin> {
     cipher: Aes128Cfb8Dec,
@@ -146,17 +147,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for StreamDecryptor<R> {
         let internal_poll = read.poll_read(cx, buf);
 
         if matches!(internal_poll, Poll::Ready(Ok(()))) {
-            // Decrypt the raw data in-place, note that our block size is 1 byte, so this is always safe
-            for block in buf.filled_mut()[original_fill..].chunks_mut(Aes128Cfb8Dec::block_size()) {
-                cipher.decrypt(block);
+            let slice = &mut buf.filled_mut()[original_fill..];
+            if !slice.is_empty() {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::NetInboundDecrypt);
+                cipher.decrypt(slice);
             }
         }
 
         internal_poll
     }
 }
-
-type Aes128Cfb8Enc = cfb8::Encryptor<aes::Aes128>;
 
 pub struct RawPacket {
     pub id: i32,

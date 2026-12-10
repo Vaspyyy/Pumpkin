@@ -204,6 +204,16 @@ impl Controls {
     pub const fn idx(&self) -> usize {
         self.0.trailing_zeros() as usize
     }
+
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
 }
 
 impl BitOr for Controls {
