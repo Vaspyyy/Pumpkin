@@ -1,9 +1,12 @@
-//! Epic gigantic-scale ReTerraForged-inspired continental Overworld generator.
+//! Titanic-scale `ReTerraForged`-inspired continental Overworld generator (1024-block tall world).
 //!
-//! Pure deterministic 2D heightmap + meandering navigable river networks + macro geological
-//! landform blending + altitude-cooled climate + slope-aware strata + fast 3D underground
-//! dry interconnected caverns. Designed both for ultra-fast `PunyPumpkin` chunk generation
-//! and as a pure `(seed, x, z)` sampler reusable directly by Horizon's far-LOD system.
+//! Pure deterministic 2D macro heightmap + grand navigable meandering river networks +
+//! gigantic-scale geological landform blending + altitude-cooled climate + clean slope-aware
+//! geological strata + fast 3D underground dry interconnected caverns.
+//!
+//! Designed for both ultra-fast `PunyPumpkin` chunk generation (`min_y = -64`, `height = 1024`,
+//! `max_y = 959`, `cloud_height = 560`) and as a pure `(seed, x, z)` sampler reusable directly
+//! by Horizon's far-LOD system for multi-kilometer vistas.
 
 use pumpkin_data::{Block, BlockStateId, chunk::Biome};
 
@@ -17,17 +20,17 @@ pub const DEEP_LAVA_LEVEL: i32 = -54;
 pub struct ColumnSample {
     /// Final solid surface Y coordinate (inclusive top solid block).
     pub surface_y: i32,
-    /// Sea-floor / solid height (same as `surface_y`, always below `SEA_LEVEL` in water).
+    /// True in ocean basins (`surface_y < SEA_LEVEL`).
     pub is_ocean: bool,
-    /// True inside a navigable river channel (`surface_y < SEA_LEVEL` inland).
+    /// True inside a grand navigable river channel (`surface_y < SEA_LEVEL` inland).
     pub is_river: bool,
-    /// 0.0..=1.0 intensity of being on a sandy/alluvial riverbank or coastal beach.
+    /// `0.0..=1.0` intensity of being on a sandy/alluvial riverbank or coastal beach.
     pub bank_factor: f32,
-    /// 0.0..=1.0 intensity of badlands/terracotta massif geology.
+    /// `0.0..=1.0` intensity of stepped terracotta badlands massif geology.
     pub badlands_weight: f32,
-    /// 0.0..=1.0 intensity of sweeping desert dune geology.
+    /// `0.0..=1.0` intensity of sweeping wind-rippled desert dune geology.
     pub desert_weight: f32,
-    /// Altitude-cooled effective temperature in roughly `[-1.2, 1.0]`.
+    /// Altitude-cooled effective temperature in roughly `[-1.5, 1.0]`.
     pub effective_temp: f32,
     /// Macro moisture in roughly `[-1.0, 1.0]`.
     pub moisture: f32,
@@ -35,7 +38,7 @@ pub struct ColumnSample {
     pub biome_id: u8,
 }
 
-/// Self-contained, `Send + Sync` continental world terrain generator seeded from `world_seed`.
+/// Self-contained, `Send + Sync` Titanic continental world terrain generator seeded from `world_seed`.
 #[derive(Clone, Debug)]
 pub struct ContinentalTerrain {
     seed: u64,
@@ -121,126 +124,124 @@ impl ContinentalTerrain {
         let fx = f64::from(x);
         let fz = f64::from(z);
 
-        // 1. Macro domain warp (gives organic continental coastlines and curved ridges).
-        let wx = fbm2(fx / 1600.0, fz / 1600.0, self.warp_x_seed, 2) * 420.0;
-        let wz = fbm2(fx / 1600.0, fz / 1600.0, self.warp_z_seed, 2) * 420.0;
+        // 1. Titanic macro domain warp (broad, organic coastlines and sweeping cordilleras).
+        let wx = fbm2(fx / 3600.0, fz / 3600.0, self.warp_x_seed, 2) * 1050.0;
+        let wz = fbm2(fx / 3600.0, fz / 3600.0, self.warp_z_seed, 2) * 1050.0;
         let px = fx + wx;
         let pz = fz + wz;
 
-        // 2. Epic continental landmass (~3,400-block continents + real open oceans).
-        let cont_macro = fbm2(px / 3400.0, pz / 3400.0, self.continent_seed, 4);
-        let cont_coast = fbm2(fx / 650.0, fz / 650.0, self.detail_seed ^ 0x51A7, 2) * 0.10;
-        // Soft coastal-continent lift around origin so players always spawn on a scenic continent.
+        // 2. Massive ~8,200-block continents + vast open oceans, gulfs, and inland seas.
+        let cont_macro = fbm2(px / 8200.0, pz / 8200.0, self.continent_seed, 4);
+        let cont_coast = fbm2(fx / 1600.0, fz / 1600.0, self.detail_seed ^ 0x51A7, 2) * 0.085;
+        // Gentle spawn-zone continental lift so players always start on a grand continent.
         let origin_dist = fx.hypot(fz);
-        let spawn_lift = 0.28 * smoothstep(1800.0, 450.0, origin_dist);
+        let spawn_lift = 0.26 * smoothstep(4200.0, 1100.0, origin_dist);
         let continent = cont_macro + cont_coast + spawn_lift;
 
-        // 3. Macro climate fields (~2,800-block temperature & ~2,400-block moisture provinces).
-        // Slight contrast boost counteracts fBm central-limit narrowing so hot deserts,
-        // terracotta badlands, jungles, and polar tundras all form rich macro provinces.
-        let temp_base = (fbm2(px / 2800.0, pz / 2800.0, self.temp_seed, 3) * 1.28).clamp(-1.0, 1.0);
+        // 3. Macro climate provinces (~6,200-block temperature & ~5,400-block moisture realms).
+        let temp_base = (fbm2(px / 6200.0, pz / 6200.0, self.temp_seed, 3) * 1.32).clamp(-1.0, 1.0);
         let moisture =
-            (fbm2(px / 2400.0, pz / 2400.0, self.moisture_seed, 3) * 1.28).clamp(-1.0, 1.0);
+            (fbm2(px / 5400.0, pz / 5400.0, self.moisture_seed, 3) * 1.32).clamp(-1.0, 1.0);
 
-        // 4. Ocean vs land elevation shaping.
+        // 4. Ocean basin & smooth continental shelf.
         let is_ocean = continent < 0.0;
-        let land_mask = smoothstep(-0.02, 0.16, continent);
+        let land_mask = smoothstep(-0.015, 0.14, continent);
 
-        // Smooth continental shelf & deep ocean basin.
-        let ocean_h = if continent < -0.25 {
-            let deep = smoothstep(-0.25, -0.70, continent);
-            let abyss_detail = fbm2(fx / 240.0, fz / 240.0, self.detail_seed, 2) * 5.0;
-            lerp(44.0, 26.0, deep) + abyss_detail
+        let ocean_h = if continent < -0.22 {
+            let deep = smoothstep(-0.22, -0.68, continent);
+            let abyss_detail = fbm2(fx / 620.0, fz / 620.0, self.detail_seed, 2) * 6.5;
+            lerp(42.0, 18.0, deep) + abyss_detail
         } else {
-            let shelf = smoothstep(-0.25, 0.0, continent);
-            lerp(44.0, 62.2, shelf)
+            let shelf = smoothstep(-0.22, 0.0, continent);
+            lerp(42.0, 62.2, shelf)
         };
 
-        // 5. Macro geological landforms on land.
-        // 5a. Broad fertile plains & gentle rolling valleys (buildable heartlands).
+        // 5. Titanic macro geological landforms (smooth, cohesive, kilometer-scale).
+        // 5a. Broad fertile plains & gentle rolling heartlands (Y=66..102, ultra-smooth).
         let plains_undulation =
-            (fbm2(fx / 460.0, fz / 460.0, self.detail_seed, 3) * 0.5 + 0.5) * 14.0;
-        let base_land = f64::from(SEA_LEVEL) + 2.5 + continent.max(0.0) * 18.0 + plains_undulation;
+            (fbm2(fx / 1350.0, fz / 1350.0, self.detail_seed, 3) * 0.5 + 0.5) * 24.0;
+        let base_land = f64::from(SEA_LEVEL) + 3.0 + continent.max(0.0) * 26.0 + plains_undulation;
 
-        // 5b. Sweeping wind-rippled desert dunes (hot + dry).
-        let desert_w = smoothstep(0.12, 0.36, temp_base) * smoothstep(0.08, -0.22, moisture);
-        let dune_swell = (fbm2(px / 420.0, pz / 420.0, self.dune_seed, 3) * 0.5 + 0.5) * 26.0;
-        let dune_phase = (fx * 0.72 + fz * 0.69) / 30.0
-            + fbm2(fx / 180.0, fz / 180.0, self.dune_seed ^ 0xBEEF, 2) * 2.8;
-        let dune_ripple = (dune_phase.sin() * 0.5 + 0.5).powf(1.4) * 4.5;
+        // 5b. Vast wind-rippled desert seas (1,050-block erg swells + broad sculpted dunes).
+        let desert_w = smoothstep(0.10, 0.35, temp_base) * smoothstep(0.10, -0.20, moisture);
+        let dune_swell = (fbm2(px / 1050.0, pz / 1050.0, self.dune_seed, 3) * 0.5 + 0.5) * 52.0;
+        let dune_phase = (fx * 0.72 + fz * 0.69) / 72.0
+            + fbm2(fx / 460.0, fz / 460.0, self.dune_seed ^ 0xBEEF, 2) * 3.0;
+        let dune_ripple = (dune_phase.sin() * 0.5 + 0.5).powf(1.35) * 8.0;
         let dune_add = desert_w * (dune_swell + dune_ripple);
 
-        // 5c. Dramatic stepped terracotta badlands massifs rising out of dry valleys.
-        let badlands_noise = fbm2(px / 1150.0, pz / 1150.0, self.badlands_seed, 3);
+        // 5c. Monumental stepped terracotta badlands massifs (rising 160-260 blocks above valleys!).
+        let badlands_noise = fbm2(px / 2600.0, pz / 2600.0, self.badlands_seed, 3);
         let badlands_w = desert_w * smoothstep(-0.04, 0.24, badlands_noise);
-        let badlands_raw_ridge = ridged_fbm2(px / 520.0, pz / 520.0, self.badlands_seed ^ 0x77, 4);
-        let badlands_raw_h = badlands_raw_ridge * 102.0 + 18.0;
-        // Quantized geological plateau terracing (distinct stepped mesa ledges).
-        let badlands_terraced = terrace(badlands_raw_h, 11.0, 0.62);
+        let badlands_raw_ridge =
+            ridged_fbm2(px / 1150.0, pz / 1150.0, self.badlands_seed ^ 0x77, 4);
+        let badlands_raw_h = badlands_raw_ridge.powf(1.15) * 225.0 + 30.0;
+        // Bold 16-block geological plateau terraces (dramatic canyon & mesa ledges).
+        let badlands_terraced = terrace(badlands_raw_h, 16.0, 0.64);
         let badlands_add = badlands_w * badlands_terraced;
 
-        // 5d. Rolling wooded highlands & foothills (temperate/cool/humid interiors).
+        // 5d. Sweeping wooded highlands & forested mountain foothills (Y=110..260).
         let hills_mask = smoothstep(
-            -0.08,
-            0.45,
-            fbm2(px / 1350.0, pz / 1350.0, self.hills_seed, 3),
+            -0.06,
+            0.46,
+            fbm2(px / 2900.0, pz / 2900.0, self.hills_seed, 3),
         );
-        let hills_shape =
-            (fbm2(px / 520.0, pz / 520.0, self.hills_seed ^ 0x33, 4) * 0.5 + 0.5).powf(1.25) * 58.0;
+        let hills_shape = (fbm2(px / 1250.0, pz / 1250.0, self.hills_seed ^ 0x33, 4) * 0.5 + 0.5)
+            .powf(1.25)
+            * 135.0;
         let hills_add = (1.0 - desert_w * 0.85) * hills_mask * hills_shape;
 
-        // 5e. Epic gigantic eroded alpine mountain chains (up to Y ~265-275).
-        let inland = smoothstep(0.14, 0.46, continent);
-        let chain_raw = ridged_fbm2(px / 2400.0, pz / 2400.0, self.mountain_chain_seed, 3);
-        let chain_mask = smoothstep(0.32, 0.72, chain_raw) * inland * (1.0 - badlands_w * 0.7);
-        let peak_detail = eroded_ridged_fbm2(px / 680.0, pz / 680.0, self.mountain_ridge_seed, 5);
-        // Concave talus foot transitioning into dramatic razor peaks.
-        let mountain_add = chain_mask * (peak_detail.powf(1.35) * 198.0 + 14.0);
+        // 5e. TITANIC ALPINE CORDILLERAS (piercing the Y=560 cloud layer, peaking at Y=500-740!).
+        let inland = smoothstep(0.12, 0.44, continent);
+        let chain_raw = ridged_fbm2(px / 5400.0, pz / 5400.0, self.mountain_chain_seed, 3);
+        let chain_mask = smoothstep(0.28, 0.70, chain_raw) * inland * (1.0 - badlands_w * 0.72);
+        let peak_detail = eroded_ridged_fbm2(px / 1550.0, pz / 1550.0, self.mountain_ridge_seed, 5);
+        // Sweeping concave glacial apron rising into massive razor-crested Himalayan spires.
+        let mountain_add = chain_mask * (peak_detail.powf(1.32) * 560.0 + 36.0);
 
         let raw_land_h = base_land + dune_add + badlands_add + hills_add + mountain_add;
         let mut height = lerp(ocean_h, raw_land_h, land_mask);
 
-        // 6. Coherent navigable meandering river networks carving continuous valleys to sea.
-        let rwx = fbm2(fx / 720.0, fz / 720.0, self.river_warp_x_seed, 3) * 340.0;
-        let rwz = fbm2(fx / 720.0, fz / 720.0, self.river_warp_z_seed, 3) * 340.0;
+        // 6. Grand navigable meandering river arteries (55-100 blocks wide, 140-200 at estuaries!).
+        let rwx = fbm2(fx / 1650.0, fz / 1650.0, self.river_warp_x_seed, 3) * 820.0;
+        let rwz = fbm2(fx / 1650.0, fz / 1650.0, self.river_warp_z_seed, 3) * 820.0;
         let rx = fx + rwx;
         let rz = fz + rwz;
 
-        // Major continental arteries (`river_a`) can carve dramatic gorges across continents,
-        // while secondary tributaries (`river_b`) naturally peter out on high alpine massifs
-        // so mountain ranges remain majestic and unbroken.
-        let river_a = noise2(rx / 2600.0, rz / 2600.0, self.river_a_seed).abs();
-        let trib_suppress = 1.0 + smoothstep(0.25, 0.65, chain_mask) * 3.5;
+        // Major continental rivers (`river_a`) carve grand valleys/passes to the sea,
+        // while tributaries (`river_b`) fade gracefully on towering alpine massifs.
+        let river_a = noise2(rx / 5800.0, rz / 5800.0, self.river_a_seed).abs();
+        let trib_suppress = 1.0 + smoothstep(0.22, 0.62, chain_mask) * 4.0;
         let river_b =
-            noise2(rx / 1750.0, rz / 1750.0, self.river_b_seed).abs() * 1.42 * trib_suppress;
+            noise2(rx / 3800.0, rz / 3800.0, self.river_b_seed).abs() * 1.45 * trib_suppress;
         let river_dist = river_a.min(river_b);
 
-        // Rivers widen gracefully into estuaries as they meet the ocean coast.
-        let estuary_boost = 1.0 + 0.50 * smoothstep(0.15, 0.0, continent.max(0.0));
+        // Rivers fan gracefully into wide navigable coastal estuaries.
+        let estuary_boost = 1.0 + 0.65 * smoothstep(0.14, 0.0, continent.max(0.0));
         let channel_w = 0.0115 * estuary_boost;
-        let bank_w = 0.026 * estuary_boost;
-        let valley_w = 0.084 * estuary_boost;
+        let bank_w = 0.024 * estuary_boost;
+        let valley_w = 0.078 * estuary_boost;
 
         let mut is_river = false;
         let mut bank_factor = 0.0f32;
 
         if !is_ocean && river_dist < valley_w {
             let valley_blend = smoothstep(valley_w, bank_w, river_dist);
-            // Carve a sweeping terraced valley floor down toward Y=65..72 around the river.
+            // Carve a sweeping, flat-floored alluvial floodplain valley (Y=65..74).
             let valley_floor = f64::from(SEA_LEVEL)
-                + 2.0
-                + (fbm2(fx / 260.0, fz / 260.0, self.detail_seed ^ 0x19, 2) * 0.5 + 0.5) * 6.0;
-            let valley_strength = valley_blend * smoothstep(0.0, 0.05, continent);
-            height = lerp(height, valley_floor.min(height), valley_strength * 0.92);
+                + 2.2
+                + (fbm2(fx / 650.0, fz / 650.0, self.detail_seed ^ 0x19, 2) * 0.5 + 0.5) * 7.5;
+            let valley_strength = valley_blend * smoothstep(0.0, 0.045, continent);
+            height = lerp(height, valley_floor.min(height), valley_strength * 0.94);
 
-            // Sandy/alluvial riverbank apron.
-            let b_prox = smoothstep(valley_w * 0.62, channel_w, river_dist);
+            // Smooth sandy/alluvial riverbank apron.
+            let b_prox = smoothstep(valley_w * 0.56, channel_w, river_dist);
             bank_factor = (b_prox as f32).clamp(0.0, 1.0);
 
             if river_dist < bank_w {
-                let channel_t = smoothstep(bank_w, channel_w * 0.45, river_dist);
-                // Deep navigable channel (Y=55..59, 4-8 blocks deep for cogs & barges).
-                let river_bed = f64::from(SEA_LEVEL) - 6.5 + (1.0 - channel_t) * 3.0;
+                let channel_t = smoothstep(bank_w, channel_w * 0.42, river_dist);
+                // Deep navigable river channel (Y=50..56, 7-13 blocks deep for large vessels).
+                let river_bed = f64::from(SEA_LEVEL) - 11.5 + (1.0 - channel_t) * 4.5;
                 height = lerp(height, river_bed, channel_t);
                 if height < f64::from(SEA_LEVEL) - 0.25 {
                     is_river = true;
@@ -248,16 +249,18 @@ impl ContinentalTerrain {
             }
         }
 
-        // Organic coastal beaches along gentle shorelines (modulated so headlands stay grassy/rocky).
-        let beach_var = 0.5 + 0.5 * noise2(fx / 360.0, fz / 360.0, self.detail_seed ^ 0x4C0A);
-        let beach_band = 0.016 + 0.024 * beach_var;
-        if !is_ocean && continent < beach_band && height <= f64::from(SEA_LEVEL) + 4.5 {
+        // Organic coastal beaches along gentle shorelines (headlands stay grassy/rocky).
+        let beach_var = 0.5 + 0.5 * noise2(fx / 780.0, fz / 780.0, self.detail_seed ^ 0x4C0A);
+        let beach_band = 0.012 + 0.022 * beach_var;
+        if !is_ocean && continent < beach_band && height <= f64::from(SEA_LEVEL) + 5.5 {
             let coast_prox = smoothstep(beach_band, 0.0, continent) as f32;
             bank_factor = bank_factor.max(coast_prox);
         }
 
-        let surface_y = (height.round() as i32).clamp(-56, 308);
-        let altitude_drop = ((surface_y - 92).max(0) as f64) * 0.0072;
+        let surface_y = (height.round() as i32).clamp(-56, 940);
+        // Realistic Titanic altitude lapse rate: lush green forests climb up to Y=260,
+        // alpine rock/tundra occupies Y=260..340, and permanent snowcaps crown Y=330..740+.
+        let altitude_drop = ((surface_y - 165).max(0) as f64) * 0.0038;
         let effective_temp = (temp_base - altitude_drop) as f32;
         let moisture_f32 = moisture as f32;
         let badlands_f32 = badlands_w as f32;
@@ -311,17 +314,16 @@ impl ContinentalTerrain {
         let fy = f64::from(y);
         let fz = f64::from(z);
 
-        // 1. Interconnected ridged spaghetti cave tunnels across the whole underground.
-        let s1 = noise3(fx / 46.0, fy / 32.0, fz / 46.0, self.cave_spag_a_seed).abs();
-        let s2 = noise3(fx / 46.0, fy / 32.0, fz / 46.0, self.cave_spag_b_seed).abs();
+        // 1. Interconnected ridged spaghetti cave tunnels across the underground.
+        let s1 = noise3(fx / 52.0, fy / 36.0, fz / 52.0, self.cave_spag_a_seed).abs();
+        let s2 = noise3(fx / 52.0, fy / 36.0, fz / 52.0, self.cave_spag_b_seed).abs();
         let tunnel_r = s1.hypot(s2);
-        // Carve smooth interconnected tunnels where both noise sheets cross zero.
-        let tunnel_density = (tunnel_r - 0.135) as f32;
+        let tunnel_density = (tunnel_r - 0.132) as f32;
 
-        // 2. Large dramatic underground cheese caverns below Y=36.
-        let cheese_density = if y < 40 {
-            let depth_bias = smoothstep(40.0, 12.0, fy) * 0.12;
-            let c = fbm3(fx / 84.0, fy / 52.0, fz / 84.0, self.cave_cheese_seed, 2);
+        // 2. Vast underground cathedral cheese caverns below Y=44.
+        let cheese_density = if y < 44 {
+            let depth_bias = smoothstep(44.0, 10.0, fy) * 0.12;
+            let c = fbm3(fx / 92.0, fy / 56.0, fz / 92.0, self.cave_cheese_seed, 2);
             (0.42 - depth_bias - c) as f32
         } else {
             1.0
@@ -333,11 +335,11 @@ impl ContinentalTerrain {
     /// Picks a scenic, solid, non-ocean/non-river spawn column near `(0, 0)`.
     #[must_use]
     pub fn find_spawn_position(&self) -> (i32, i32, i32) {
-        let mut best = (0, 70, 0);
+        let mut best = (0, 72, 0);
         let mut best_score = f32::NEG_INFINITY;
-        // Spiral out up to 768 blocks in 24-block steps to find a scenic flat valley/plain.
+        // Spiral out up to 1,536 blocks in 48-block steps to find a scenic valley/plain overlook.
         for ring in 0..=32i32 {
-            let step = ring * 24;
+            let step = ring * 48;
             let candidates = if ring == 0 {
                 vec![(0, 0)]
             } else {
@@ -354,32 +356,32 @@ impl ContinentalTerrain {
             };
             for (cx, cz) in candidates {
                 let col = self.sample_column(cx, cz);
-                if col.is_ocean || col.is_river || col.surface_y < SEA_LEVEL + 1 {
+                if col.is_ocean || col.is_river || col.surface_y < SEA_LEVEL + 2 {
                     continue;
                 }
-                if col.surface_y > 115 {
+                if col.surface_y > 140 {
                     continue;
                 }
-                let h_x = self.sample_column(cx + 4, cz).surface_y;
-                let h_z = self.sample_column(cx, cz + 4).surface_y;
+                let h_x = self.sample_column(cx + 6, cz).surface_y;
+                let h_z = self.sample_column(cx, cz + 6).surface_y;
                 let slope = ((col.surface_y - h_x).abs() + (col.surface_y - h_z).abs()) as f32;
                 let flatness = 12.0 - slope;
                 let scenic_temp = 1.0 - (col.effective_temp - 0.15).abs();
-                let proximity = -((cx * cx + cz * cz) as f32).sqrt() * 0.008;
+                let proximity = -((cx * cx + cz * cz) as f32).sqrt() * 0.004;
                 let score = flatness + scenic_temp * 4.0 + proximity;
                 if score > best_score {
                     best_score = score;
                     best = (cx, col.surface_y + 1, cz);
                 }
             }
-            if best_score > 11.0 {
+            if best_score > 11.5 {
                 break;
             }
         }
         best
     }
 
-    /// Computes slope-aware geological strata surface blocks for a column at `(x, z)`.
+    /// Computes clean slope-aware geological strata surface blocks for a column at `(x, z)`.
     /// Returns `(top_id, under_id, deep_id, underwater_id, surface_depth, is_badlands)`.
     #[must_use]
     pub fn surface_palette(
@@ -399,7 +401,6 @@ impl ContinentalTerrain {
         let andesite = Block::ANDESITE.default_state.id;
         let grass = Block::GRASS_BLOCK.default_state.id;
         let dirt = Block::DIRT.default_state.id;
-        let coarse_dirt = Block::COARSE_DIRT.default_state.id;
         let sand = Block::SAND.default_state.id;
         let sandstone = Block::SANDSTONE.default_state.id;
         let red_sand = Block::RED_SAND.default_state.id;
@@ -409,22 +410,22 @@ impl ContinentalTerrain {
         let mud = Block::MUD.default_state.id;
         let clay = Block::CLAY.default_state.id;
 
-        // 1. Stepped Terracotta Badlands ridges (dramatic horizontal bands!).
-        if col.badlands_weight > 0.30
+        // 1. Stepped Terracotta Badlands massifs (bold horizontal strata bands!).
+        if col.badlands_weight > 0.28
             || col.biome_id == Biome::BADLANDS.id
             || col.biome_id == Biome::ERODED_BADLANDS.id
             || col.biome_id == Biome::WOODED_BADLANDS.id
         {
-            return (red_sand, red_sand, stone, red_sand, 10, true);
+            return (red_sand, red_sand, stone, red_sand, 12, true);
         }
 
         // 2. Riverbeds & ocean floors.
         if col.is_ocean || col.is_river {
-            let bed = if col.desert_weight > 0.30 || col.effective_temp > 0.35 {
+            let bed = if col.desert_weight > 0.30 || col.effective_temp > 0.32 {
                 sand
             } else if fast_pos_hash(x >> 2, 0, z >> 2).trailing_zeros() >= 3 && col.is_river {
                 clay
-            } else if col.surface_y > 54 {
+            } else if col.surface_y > 52 {
                 sand
             } else {
                 gravel
@@ -433,9 +434,9 @@ impl ContinentalTerrain {
             return (bed, sub, stone, bed, 3, false);
         }
 
-        // 3. Steep geological rock cliffs (ReTerraForged signature!).
-        if slope >= 2.25 {
-            if col.desert_weight > 0.40 {
+        // 3. Steep geological rock cliffs (clean exposed stone/andesite faces).
+        if slope >= 2.05 {
+            if col.desert_weight > 0.38 {
                 return (sandstone, sandstone, stone, sand, 4, false);
             }
             let rock = if ((col.surface_y + ((x ^ z) & 3)) & 7) < 2 {
@@ -446,19 +447,24 @@ impl ContinentalTerrain {
             return (rock, stone, stone, gravel, 2, false);
         }
 
-        // 4. High alpine snowcaps & jagged mountain crests.
-        if col.surface_y >= 152 && col.effective_temp < 0.12 {
-            if slope >= 1.45 {
-                return (stone, stone, stone, gravel, 2, false);
+        // 4. High Titanic alpine snowcaps & jagged glacial crests (Y >= 285).
+        if col.surface_y >= 285 && col.effective_temp < 0.08 {
+            if slope >= 1.55 {
+                let rock = if ((col.surface_y + ((x ^ z) & 3)) & 7) < 2 {
+                    andesite
+                } else {
+                    stone
+                };
+                return (rock, stone, stone, gravel, 2, false);
             }
             return (snow_block, stone, stone, gravel, 3, false);
         }
 
-        // 5. Desert dunes & sandy river valleys / coastal beaches.
-        if col.desert_weight > 0.35 || col.biome_id == Biome::DESERT.id {
+        // 5. Sweeping desert dunes & sandy riverbanks / coastal beaches.
+        if col.desert_weight > 0.32 || col.biome_id == Biome::DESERT.id {
             return (sand, sand, sandstone, sand, 4, false);
         }
-        if col.bank_factor > 0.42 && col.surface_y <= SEA_LEVEL + 5 && slope < 1.3 {
+        if col.bank_factor > 0.42 && col.surface_y <= SEA_LEVEL + 6 && slope < 1.25 {
             let bank = if col.effective_temp < -0.35 {
                 gravel
             } else {
@@ -468,14 +474,9 @@ impl ContinentalTerrain {
             return (bank, sub, stone, bank, 3, false);
         }
 
-        // 6. Medium talus slopes (gravel/coarse dirt apron at mountain bases).
-        if slope >= 1.40 {
-            let talus = if col.surface_y >= 112 {
-                gravel
-            } else {
-                coarse_dirt
-            };
-            return (talus, stone, stone, gravel, 3, false);
+        // 6. High-altitude alpine scree/talus ONLY above Y=220 (keeps lush foothills clean grass!).
+        if col.surface_y >= 220 && slope >= 1.60 {
+            return (gravel, stone, stone, gravel, 3, false);
         }
 
         // 7. Biome-specific valley, forest, taiga, and swamp soils.
@@ -525,9 +526,9 @@ impl ContinentalTerrain {
             &Block::WHITE_TERRACOTTA,
             &Block::TERRACOTTA,
         ];
-        // Gentle geological wave so strata bands dip naturally across ridge faces.
-        let tilt = ((x >> 4) + (z >> 5)) & 3;
-        let idx = (y + tilt).rem_euclid(16) as usize;
+        // Thicker geological bedding (2 blocks per band) for grand Titanic mesa readability.
+        let tilt = ((x >> 5) + (z >> 6)) & 3;
+        let idx = ((y >> 1) + tilt).rem_euclid(16) as usize;
         BANDS[idx].default_state.id
     }
 }
@@ -545,7 +546,7 @@ fn choose_biome(
     continent: f32,
 ) -> u8 {
     if is_ocean {
-        let deep = surface_y < 46;
+        let deep = surface_y < 42;
         return if effective_temp < -0.45 {
             if deep {
                 Biome::DEEP_FROZEN_OCEAN.id
@@ -564,7 +565,7 @@ fn choose_biome(
             } else {
                 Biome::OCEAN.id
             }
-        } else if effective_temp < 0.50 {
+        } else if effective_temp < 0.48 {
             if deep {
                 Biome::DEEP_LUKEWARM_OCEAN.id
             } else {
@@ -576,118 +577,109 @@ fn choose_biome(
     }
 
     if is_river {
-        return if effective_temp < -0.42 {
+        return if effective_temp < -0.45 {
             Biome::FROZEN_RIVER.id
         } else {
             Biome::RIVER.id
         };
     }
 
-    // High alpine mountain peaks & upper slopes.
-    if surface_y >= 172 {
+    if badlands_w > 0.28 {
+        return if surface_y > 220 {
+            Biome::ERODED_BADLANDS.id
+        } else if moisture > -0.12 && surface_y > 160 {
+            Biome::WOODED_BADLANDS.id
+        } else {
+            Biome::BADLANDS.id
+        };
+    }
+
+    // Titanic alpine peaks & high ridges (Y >= 310).
+    if surface_y >= 310 {
         return if effective_temp < -0.15 {
-            Biome::FROZEN_PEAKS.id
-        } else if effective_temp < 0.15 {
+            if surface_y >= 420 {
+                Biome::FROZEN_PEAKS.id
+            } else {
+                Biome::JAGGED_PEAKS.id
+            }
+        } else if effective_temp < 0.12 {
             Biome::JAGGED_PEAKS.id
         } else {
             Biome::STONY_PEAKS.id
         };
     }
-    if surface_y >= 134 {
-        return if effective_temp < -0.18 {
+
+    // High alpine slopes, groves & meadows (Y = 230..309).
+    if surface_y >= 230 {
+        return if effective_temp < -0.05 {
             Biome::SNOWY_SLOPES.id
-        } else if effective_temp < 0.05 {
+        } else if effective_temp < 0.14 {
             Biome::GROVE.id
-        } else if moisture > 0.12 {
+        } else if moisture > 0.22 {
             Biome::CHERRY_GROVE.id
         } else {
             Biome::MEADOW.id
         };
     }
 
-    // Coastal beaches.
-    if continent < 0.055 && bank_factor > 0.45 && surface_y <= SEA_LEVEL + 5 {
+    // Coastal beaches & sandy river edges.
+    if bank_factor > 0.42 && surface_y <= SEA_LEVEL + 6 {
         return if effective_temp < -0.35 {
             Biome::SNOWY_BEACH.id
+        } else if continent < 0.014 && surface_y > SEA_LEVEL + 4 {
+            Biome::STONY_SHORE.id
         } else {
             Biome::BEACH.id
         };
     }
 
-    // Badlands & deserts.
-    if badlands_w > 0.30 {
-        return if surface_y >= 118 {
-            Biome::WOODED_BADLANDS.id
-        } else if badlands_w > 0.65 {
-            Biome::ERODED_BADLANDS.id
-        } else {
-            Biome::BADLANDS.id
-        };
-    }
-    if desert_w > 0.35 {
+    if desert_w > 0.32 {
         return Biome::DESERT.id;
     }
 
-    // Hot & humid provinces.
-    if effective_temp > 0.32 {
-        if moisture < 0.08 {
-            return Biome::SAVANNA.id;
-        }
-        if surface_y <= SEA_LEVEL + 4 && moisture > 0.42 {
-            return Biome::MANGROVE_SWAMP.id;
-        }
-        return if moisture > 0.45 {
-            Biome::BAMBOO_JUNGLE.id
-        } else if moisture > 0.24 {
-            Biome::JUNGLE.id
-        } else {
-            Biome::SPARSE_JUNGLE.id
-        };
-    }
-
-    // Cold / boreal provinces.
-    if effective_temp < -0.26 {
-        return if moisture < -0.12 {
-            Biome::SNOWY_PLAINS.id
-        } else if effective_temp < -0.48 {
+    // Macro climate biome provinces on continents.
+    if effective_temp < -0.38 {
+        if moisture > 0.15 {
             Biome::SNOWY_TAIGA.id
-        } else if moisture > 0.34 {
+        } else {
+            Biome::SNOWY_PLAINS.id
+        }
+    } else if effective_temp < -0.05 {
+        if moisture > 0.32 {
             Biome::OLD_GROWTH_SPRUCE_TAIGA.id
-        } else if moisture > 0.15 {
+        } else if moisture > 0.05 {
             Biome::OLD_GROWTH_PINE_TAIGA.id
         } else {
             Biome::TAIGA.id
-        };
-    }
-
-    // Temperate heartlands (plains, meadows, lush forests, cherry benches, river swamps).
-    if surface_y <= SEA_LEVEL + 3 && moisture > 0.38 {
-        return Biome::SWAMP.id;
-    }
-    if moisture < -0.18 {
-        if surface_y > 96 {
-            Biome::MEADOW.id
-        } else if effective_temp > 0.12 {
-            Biome::SUNFLOWER_PLAINS.id
-        } else {
-            Biome::PLAINS.id
         }
-    } else if moisture < 0.04 {
-        if surface_y > 105 && effective_temp > 0.02 {
-            Biome::CHERRY_GROVE.id
-        } else {
-            Biome::PLAINS.id
-        }
-    } else if moisture < 0.22 {
-        Biome::BIRCH_FOREST.id
-    } else if moisture < 0.40 {
-        if effective_temp > 0.10 {
-            Biome::FLOWER_FOREST.id
-        } else {
+    } else if effective_temp < 0.25 {
+        if moisture > 0.42 {
+            Biome::DARK_FOREST.id
+        } else if moisture > 0.22 {
             Biome::FOREST.id
+        } else if moisture > 0.02 {
+            Biome::BIRCH_FOREST.id
+        } else if moisture > -0.18 {
+            if surface_y > 140 {
+                Biome::MEADOW.id
+            } else {
+                Biome::PLAINS.id
+            }
+        } else {
+            Biome::FLOWER_FOREST.id
         }
+    } else if moisture > 0.42 {
+        if surface_y <= SEA_LEVEL + 8 {
+            Biome::MANGROVE_SWAMP.id
+        } else {
+            Biome::JUNGLE.id
+        }
+    } else if moisture > 0.18 {
+        Biome::SPARSE_JUNGLE.id
+    } else if moisture > -0.06 {
+        Biome::SAVANNA.id
     } else {
-        Biome::DARK_FOREST.id
+        Biome::SAVANNA_PLATEAU.id
     }
 }
 
@@ -746,7 +738,6 @@ const fn hash2(ix: i32, iz: i32, seed: u64) -> u64 {
 
 #[inline]
 fn grad2(ix: i32, iz: i32, dx: f64, dz: f64, seed: u64) -> f64 {
-    // 8 unit-length isotropic gradients (4 cardinal + 4 diagonal).
     const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
     match (hash2(ix, iz, seed) & 7) as u8 {
         0 => dx,
@@ -924,23 +915,23 @@ mod tests {
         assert!(!spawn_col.is_ocean, "spawn must not be in ocean");
         assert!(!spawn_col.is_river, "spawn must not be in river");
         assert!(
-            sy > SEA_LEVEL && sy <= 120,
+            sy > SEA_LEVEL && sy <= 145,
             "spawn Y should be scenic dry land, got {sy}"
         );
 
-        // Survey an 8192x8192 world region on a 32-block grid (256x256 samples).
+        // Survey a 20,480 x 20,480 world region on an 80-block grid (256x256 samples).
         let mut ocean_cnt = 0usize;
         let mut land_cnt = 0usize;
         let mut river_cnt = 0usize;
         let mut badlands_cnt = 0usize;
         let mut desert_cnt = 0usize;
-        let mut mountain_cnt = 0usize;
+        let mut alpine_cnt = 0usize;
         let mut max_y = i32::MIN;
         let mut min_y = i32::MAX;
 
         for gz in -128..128i32 {
             for gx in -128..128i32 {
-                let col = terrain.sample_column(gx * 32, gz * 32);
+                let col = terrain.sample_column(gx * 80, gz * 80);
                 max_y = max_y.max(col.surface_y);
                 min_y = min_y.min(col.surface_y);
                 if col.is_ocean {
@@ -951,14 +942,14 @@ mod tests {
                 if col.is_river {
                     river_cnt += 1;
                 }
-                if col.badlands_weight > 0.30 {
+                if col.badlands_weight > 0.28 {
                     badlands_cnt += 1;
                 }
-                if col.desert_weight > 0.35 {
+                if col.desert_weight > 0.32 {
                     desert_cnt += 1;
                 }
-                if col.surface_y >= 150 {
-                    mountain_cnt += 1;
+                if col.surface_y >= 320 {
+                    alpine_cnt += 1;
                 }
             }
         }
@@ -969,31 +960,28 @@ mod tests {
             (25.0..=80.0).contains(&land_pct),
             "expected balanced continents + oceans, got {land_pct:.1}% land"
         );
+        assert!(river_cnt > 100, "expected grand rivers, got {river_cnt}");
         assert!(
-            river_cnt > 100,
-            "expected navigable rivers, got {river_cnt}"
+            max_y >= 480,
+            "expected Titanic alpine peaks above Y=480, got max_y={max_y}"
         );
-        assert!(
-            max_y >= 175,
-            "expected towering alpine mountain peaks, got max_y={max_y}"
-        );
-        assert!(min_y <= 40, "expected deep ocean basins, got min_y={min_y}");
+        assert!(min_y <= 35, "expected deep ocean basins, got min_y={min_y}");
         assert!(
             badlands_cnt > 20,
-            "expected terracotta badlands massifs, got {badlands_cnt}"
+            "expected monumental terracotta badlands massifs, got {badlands_cnt}"
         );
         assert!(
             desert_cnt > 50,
-            "expected sweeping desert dunes, got {desert_cnt}"
+            "expected vast desert dune seas, got {desert_cnt}"
         );
         assert!(
-            mountain_cnt > 50,
-            "expected substantial alpine chains, got {mountain_cnt}"
+            alpine_cnt > 50,
+            "expected substantial Titanic alpine ranges above Y=320, got {alpine_cnt}"
         );
     }
 
     #[test]
-    #[ignore = "writes shaded-relief continental map PPM to CONTINENTAL_MAP_OUT"]
+    #[ignore = "writes shaded-relief Titanic continental map PPM to CONTINENTAL_MAP_OUT"]
     fn dump_continental_relief_map() {
         use std::collections::BTreeMap;
         use std::io::Write;
@@ -1006,9 +994,9 @@ mod tests {
             .unwrap_or(12_345_678);
         let terrain = ContinentalTerrain::new(seed);
 
-        // 768x768 pixels at 12 blocks/pixel = 9,216 x 9,216 blocks centered on origin!
+        // 768x768 pixels at 28 blocks/pixel = 21,504 x 21,504 blocks (21.5 km!) centered on origin.
         let size = 768usize;
-        let step = 12i32;
+        let step = 28i32;
         let half = (size as i32) / 2;
 
         let mut cols = Vec::with_capacity(size * size);
@@ -1016,8 +1004,8 @@ mod tests {
         let mut river = 0usize;
         let mut max_y = i32::MIN;
         let mut min_y = i32::MAX;
-        let mut over_150 = 0usize;
-        let mut over_200 = 0usize;
+        let mut over_300 = 0usize;
+        let mut over_500 = 0usize;
         let mut biomes: BTreeMap<&'static str, usize> = BTreeMap::new();
 
         for pz in 0..size {
@@ -1033,11 +1021,11 @@ mod tests {
                 }
                 max_y = max_y.max(c.surface_y);
                 min_y = min_y.min(c.surface_y);
-                if c.surface_y >= 150 {
-                    over_150 += 1;
+                if c.surface_y >= 300 {
+                    over_300 += 1;
                 }
-                if c.surface_y >= 200 {
-                    over_200 += 1;
+                if c.surface_y >= 500 {
+                    over_500 += 1;
                 }
                 let bname = Biome::from_id(c.biome_id).map_or("unknown", |b| b.registry_id);
                 *biomes.entry(bname).or_insert(0) += 1;
@@ -1056,11 +1044,10 @@ mod tests {
                 let h_d = cols[(pz + 1).min(size - 1) * size + px].surface_y;
                 let gx = (h_r - h_l) as f32 / (2.0 * step as f32);
                 let gz = (h_d - h_u) as f32 / (2.0 * step as f32);
-                // Sun from NW for crisp hillshading.
-                let shade = (0.78 - gx * 0.48 - gz * 0.48).clamp(0.32, 1.28);
+                let shade = (0.78 - gx * 0.55 - gz * 0.55).clamp(0.30, 1.32);
 
                 let base: [f32; 3] = if c.is_ocean {
-                    let depth = ((SEA_LEVEL - c.surface_y) as f32 / 38.0).clamp(0.0, 1.0);
+                    let depth = ((SEA_LEVEL - c.surface_y) as f32 / 46.0).clamp(0.0, 1.0);
                     [
                         34.0 * (1.0 - depth * 0.65),
                         88.0 * (1.0 - depth * 0.55),
@@ -1068,22 +1055,21 @@ mod tests {
                     ]
                 } else if c.is_river {
                     [44.0, 118.0, 178.0]
-                } else if c.badlands_weight > 0.30 {
-                    // Terracotta strata colors modulated by elevation band.
-                    match c.surface_y.rem_euclid(5) {
+                } else if c.badlands_weight > 0.28 {
+                    match (c.surface_y >> 1).rem_euclid(5) {
                         0 => [198.0, 102.0, 62.0],
                         1 => [174.0, 74.0, 48.0],
                         2 => [216.0, 146.0, 82.0],
                         3 => [156.0, 86.0, 56.0],
                         _ => [206.0, 122.0, 76.0],
                     }
-                } else if c.surface_y >= 152 && c.effective_temp < 0.12 {
+                } else if c.surface_y >= 285 && c.effective_temp < 0.08 {
                     [236.0, 242.0, 248.0]
-                } else if gx.hypot(gz) >= 0.42 {
+                } else if gx.hypot(gz) >= 0.48 {
                     [126.0, 128.0, 132.0]
-                } else if c.desert_weight > 0.35 {
+                } else if c.desert_weight > 0.32 {
                     [224.0, 206.0, 150.0]
-                } else if c.bank_factor > 0.42 && c.surface_y <= SEA_LEVEL + 5 {
+                } else if c.bank_factor > 0.42 && c.surface_y <= SEA_LEVEL + 6 {
                     [216.0, 204.0, 158.0]
                 } else if c.effective_temp < -0.35 {
                     [198.0, 214.0, 224.0]
@@ -1106,7 +1092,7 @@ mod tests {
             }
         }
 
-        // Mark spawn position with a bright crimson 5x5 crosshair.
+        // Mark spawn position with a crimson crosshair.
         let (sx, sy, sz) = terrain.find_spawn_position();
         let spx = ((sx / step) + half).clamp(2, size as i32 - 3) as usize;
         let spz = ((sz / step) + half).clamp(2, size as i32 - 3) as usize;
@@ -1130,7 +1116,7 @@ mod tests {
         let mut sorted: Vec<_> = biomes.into_iter().collect();
         sorted.sort_by(|a, b| b.1.cmp(&a.1));
         eprintln!(
-            "CONTINENTAL MAP ({}x{} blocks, seed={}): spawn=({},{},{}) ocean={:.1}% land={:.1}% river={:.2}% min_y={} max_y={} >=150={:.2}% >=200={:.2}%",
+            "TITANIC CONTINENTAL MAP ({}x{} blocks, seed={}): spawn=({},{},{}) ocean={:.1}% land={:.1}% river={:.2}% min_y={} max_y={} >=300={:.2}% >=500={:.2}%",
             size as i32 * step,
             size as i32 * step,
             seed,
@@ -1142,11 +1128,11 @@ mod tests {
             river as f64 * 100.0 / total as f64,
             min_y,
             max_y,
-            over_150 as f64 * 100.0 / total as f64,
-            over_200 as f64 * 100.0 / total as f64,
+            over_300 as f64 * 100.0 / total as f64,
+            over_500 as f64 * 100.0 / total as f64,
         );
         eprintln!("Top biomes:");
-        for (name, cnt) in sorted.iter().take(18) {
+        for (name, cnt) in sorted.iter().take(16) {
             eprintln!("  {name:28} {:5.2}%", *cnt as f64 * 100.0 / total as f64);
         }
     }

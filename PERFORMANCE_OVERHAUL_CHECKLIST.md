@@ -426,20 +426,21 @@ User-authorized strategic pivot: preserve **100% Java 26.3 wire compatibility** 
 
 ---
 
-## Phase 8: Epic Gigantic-Scale Continental Overworld (ReTerraForged-Inspired)
-> **Goal:** Replace vanilla's noisy micro-biome Overworld terrain with sweeping gigantic-scale continents (`~3,400`-block landmasses + real open oceans), wide navigable meandering rivers carving terraced valleys to coastal estuaries, wind-rippled desert dunes, stepped terracotta badlands massifs, eroded alpine mountain chains up to `Y=265–285`, slope-aware geological strata, and fast 3D interconnected dry caverns — while making Overworld chunk generation **nearly 2× faster** than Phase 7 and keeping a pure `(seed, x, z)` Rust API ready for Horizon's far-LOD system. *(Nether and The End remain vanilla.)*
+## Phase 8: Titanic 1,024-Tall Continental Overworld (ReTerraForged / Guildmark Scale)
+> **Goal:** Expand Overworld vertical build height by **2.67×** (`min_y = -64`, `height = 1024`, `max_y = 959`, 64 sections, `cloud_height = 560.33`) and replace vanilla's micro-biome noise with true Titanic multi-kilometer continents (`~8,200`-block landmasses + deep oceans), grand navigable meandering rivers (`55–200` blocks wide carving alluvial valleys to coastal estuaries), sweeping desert ergs, monumental 16-block stepped terracotta badlands massifs (`Y=140–330`), and soaring Himalayan alpine cordilleras piercing the `Y=560` cloud deck (`Y=500–673+`) — while staying **nearly 2× faster** than Phase 7's 384-tall Overworld. *(Nether and The End remain vanilla.)*
 
-- [x] **8.1 Pure-Rust Continental Generator (`crates/pumpkin-world/src/generation/continental.rs`):**
-  - Self-contained `Send + Sync` `ContinentalTerrain` (`sample_column(x, z)`, `sample_cave_density(x, y, z)`, `surface_palette`, `badlands_strata_block`, `find_spawn_position`).
-  - Domain-warped `~3,400`-block continents + continental shelves/deep oceans + soft spawn-continent lift; `~2,800`-block temperature & `~2,400`-block moisture provinces with altitude cooling above `Y=92`.
-  - Macro landforms: fertile plains/valleys, wind-rippled desert dunes, terraced 16-band terracotta badlands massifs, wooded highlands, and weight-modulated eroded ridged-multifractal alpine chains (`max_y = 269–282`).
-  - Dual-tier meandering navigable river networks (`16–30` blocks wide, `4–8` blocks deep, fanning into coastal estuaries) with tributary suppression across high alpine massifs so mountain ranges stay unbroken.
-  - Slope-aware geological surface strata (`STONE`/`ANDESITE` cliffs at `slope >= 2.25`, gravel/coarse-dirt talus aprons at `slope >= 1.40`, snowcaps above `Y=152`, tilted 16-band badlands terracotta, organic modulated coastal beaches).
-- [x] **8.2 Zero-Alloc Overworld Wiring (`proto_chunk.rs`, `generator/mod.rs`, `structure/height_sampler.rs`, `world_info/mod.rs`):**
-  - `populate_continental_biomes`, `populate_continental_noise` (TLS-pooled `4×4×4` 3D underground cave grid below `max_surface_y - 4` with zero per-chunk heap allocs), and `build_surface_continental` (`18×18` cross-chunk slope grid, bypassing vanilla `SurfaceHeightEstimateSampler`).
-  - `NoiseHeightSampler` snaps structures (villages, outposts, temples, shipwrecks, ruined portals) directly to continental heights in O(1); `LevelData::from_world_generator` writes full `(spawn_x, spawn_y, spawn_z)`.
-- **Phase 8 Verification & Benchmarks (`profiles_phase8`, `prof-fast`):**
-  - **1A Worldgen Serial (16 ch):** `111.91 ms` (P7) → **`57.92 ms` (`3.61 ms/chunk`, `276.9 ch/s` single-threaded — `1.93×` faster than P7, `3.03×` faster than Baseline!)**; `stage.noise = 485.5 µs/ch`, `stage.surface = 319.6 µs/ch (0.00 MiB alloc)`.
-  - **1B Worldgen Concurrent (121 ch):** `291.46 ms` (P7) → **`251.38 ms` (`481+ ch/s` — `1.16×` faster than P7, `2.19×` faster than Baseline!)**.
-  - **Unit Tests:** `266/266` `pumpkin-world` tests pass (including `continental_macro_geography_invariants` and `fixed_seed_generates_vanilla_end_ship_chunk`).
-  - **Live Vulkan `horizon-client` E2E (fresh world, seed `12345678`):** `7 ms` server boot, spawned dry at `(-23.5, 67.0, -23.5)`, **637 chunks / 12,796 sections meshed in `1.08 s`**, `"error": null`.
+- [x] **8.1 Expanded 1,024-Block Overworld & Dynamic Heightmaps (`dimension.rs`, `dynamic_registry_manager.rs`, `chunk/mod.rs`, `format/{mod,anvil_stream}.rs`, `v1_18.rs`):**
+  - Expanded `Dimension::OVERWORLD` (`height = 1024`, `logical_height = 1024`, `cloud_height = 560.33`) and synced the `minecraft:dimension_type` NBT registry entry sent during Java Configuration so Horizon & Java 26.3 clients accept 64-section Overworld chunks natively.
+  - Upgraded `ChunkHeightmaps`, `Pump` v2 binary format, `anvil_stream.rs`, and `v1_18.rs` to dynamically pack `9`/`10`/`11`-bit heightmaps (`37`/`43`/`52` longs) matching each dimension's height without truncation.
+- [x] **8.2 Pure-Rust Titanic Continental Generator (`crates/pumpkin-world/src/generation/continental.rs`):**
+  - Self-contained `Send + Sync` `ContinentalTerrain` (`sample_column(x, z)`, `sample_cave_density(x, y, z)`, `surface_palette`, `badlands_strata_block`, `find_spawn_position`) — pure `(seed, x, z)` API ready for Horizon's far-LOD `LodSampler`.
+  - `~8,200`-block continents, `~6,200`-block temperature & `~5,400`-block moisture realms, `1,350`-block smooth fertile heartlands, `1,050`-block desert dunes, `1,150`-block 16-block terraced terracotta badlands massifs (`Y=140–330`), `1,250`-block wooded highlands, and `5,400`-block eroded alpine cordilleras peaking at `Y=673+` above the `Y=560` clouds.
+  - Clean slope-aware geology: lush grass across rolling foothills, `STONE`/`ANDESITE` cliffs at `slope >= 2.05`, alpine scree only above `Y=220`, snowcaps above `Y=285`, 2-block-thick tilted 16-band badlands strata.
+- [x] **8.3 Zero-Alloc Overworld Wiring (`proto_chunk.rs`, `generator/mod.rs`, `structure/height_sampler.rs`, `world_info/mod.rs`):**
+  - `populate_continental_biomes`, `populate_continental_noise` (TLS-pooled `4×4×4` 3D underground cave grid below `max_surface_y - 4`), and `build_surface_continental` (`18×18` cross-chunk slope grid, skipping vanilla `SurfaceHeightEstimateSampler`).
+- **Phase 8 Verification & Benchmarks (`profiles_phase8_titanic`, `prof-fast`, 1,024-tall Overworld):**
+  - **1A Worldgen Serial (16 × 64-section ch):** `111.91 ms` (P7 384-tall) → **`59.86 ms` (`3.73 ms/chunk`, `267.9 ch/s` single-threaded — `1.87×` faster than P7 despite 2.67× taller chunks!)**; `stage.noise = 507 µs/ch`, `stage.surface = 330 µs/ch (0.00 MiB alloc)`.
+  - **1B Worldgen Concurrent (121 × 64-section ch):** `291.46 ms` (P7 384-tall) → **`260.87 ms` (`464 ch/s`)**.
+  - **Wire Size (`zlib-rs` L1):** 64-section chunk compresses `168.7 KiB → 11.9 KiB` (`1,061 MiB/s`).
+  - **Unit Tests:** `266/266` `pumpkin-world` tests pass (including `continental_macro_geography_invariants` verifying `max_y >= 480` and `fixed_seed_generates_vanilla_end_ship_chunk`).
+  - **Live Vulkan `horizon-client` E2E (fresh 1,024-tall world, seed `12345678`):** `7 ms` server boot, spawned dry at `(-47.5, 65.0, -47.5)`, **637 chunks / `26,880` sections meshed in `1.02 s`**, `"error": null`.

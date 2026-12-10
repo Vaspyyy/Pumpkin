@@ -640,10 +640,10 @@ fn read_heightmap_long_array(
         .checked_mul(8)
         .ok_or_else(|| err("Heightmap length overflow"))?;
     let bytes = cur.read_bytes(byte_len)?;
-    if len != ChunkHeightmaps::LONGS {
+    if !ChunkHeightmaps::is_valid_longs(len) {
         return Ok(None);
     }
-    let mut arr = Vec::with_capacity(ChunkHeightmaps::LONGS);
+    let mut arr = Vec::with_capacity(len);
     let (chunks, _) = bytes.as_chunks::<8>();
     for c in chunks {
         arr.push(i64::from_be_bytes(*c));

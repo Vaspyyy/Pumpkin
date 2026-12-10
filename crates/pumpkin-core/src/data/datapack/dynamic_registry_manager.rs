@@ -115,12 +115,15 @@ impl DynamicRegistryManager {
         let mut synced_order = Vec::new();
 
         let base_regs = pumpkin_data::registry::Registry::get_synced(version);
-        for reg in base_regs {
+        for mut reg in base_regs {
             let reg_id = if reg.registry_id.contains(':') {
                 reg.registry_id.clone()
             } else {
                 format!("minecraft:{}", reg.registry_id)
             };
+            if reg_id == "minecraft:dimension_type" {
+                patch_overworld_dimension_type(&mut reg.registry_entries);
+            }
             let dyn_reg = DynamicRegistry::new(reg_id.clone(), reg.registry_entries);
             registries.insert(reg_id.clone(), dyn_reg);
             synced_order.push(reg_id);
@@ -276,6 +279,44 @@ impl DynamicRegistryManager {
             }
         }
         result
+    }
+}
+
+/// Syncs the `minecraft:overworld` (and `overworld_caves`) `dimension_type` registry NBT
+/// with `PunyPumpkin`'s expanded [`pumpkin_data::dimension::Dimension::OVERWORLD`] build height
+/// (`height = 1024`, `logical_height = 1024`, `cloud_height = 560.33`) so Java clients
+/// (including Horizon) accept 64-section Titanic Overworld chunks natively.
+fn patch_overworld_dimension_type(entries: &mut [RegistryEntryData]) {
+    use pumpkin_data::dimension::Dimension;
+    use pumpkin_nbt::{Nbt, compound::NbtCompound, tag::NbtTag};
+
+    for entry in entries.iter_mut() {
+        if entry.entry_id != "minecraft:overworld" && entry.entry_id != "minecraft:overworld_caves"
+        {
+            continue;
+        }
+        let Some(bytes) = entry.data.as_deref() else {
+            continue;
+        };
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut reader = pumpkin_nbt::deserializer::NbtReadHelperJava::new(
+            pumpkin_nbt::deserializer::NbtStreamReader(&mut cursor),
+        );
+        let Ok(mut root) = Nbt::read_unnamed(&mut reader).map(|nbt| nbt.root_tag) else {
+            continue;
+        };
+        root.put_int("min_y", Dimension::OVERWORLD.min_y);
+        root.put_int("height", Dimension::OVERWORLD.height);
+        root.put_int("logical_height", Dimension::OVERWORLD.logical_height);
+        if let Some(cloud_h) = Dimension::OVERWORLD.cloud_height {
+            let mut attrs = root
+                .get_compound("attributes")
+                .cloned()
+                .unwrap_or_else(NbtCompound::new);
+            attrs.put_double("minecraft:visual/cloud_height", f64::from(cloud_h));
+            root.put("attributes", NbtTag::Compound(attrs));
+        }
+        entry.data = Some(Nbt::from(root).write_unnamed().to_vec().into_boxed_slice());
     }
 }
 

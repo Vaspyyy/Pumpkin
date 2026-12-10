@@ -275,8 +275,58 @@ pub struct ChunkHeightmaps {
 }
 
 impl ChunkHeightmaps {
-    /// Longs a heightmap occupies: 256 columns of 9 bits, 7 columns per long.
+    /// Vanilla 384-block heightmap long count (256 columns of 9 bits, 7 per long).
     pub const LONGS: usize = 37;
+
+    /// Bits per column required for a world of `world_height` blocks (`>= 9` for vanilla compat).
+    #[inline]
+    #[must_use]
+    pub const fn bits_for_height(world_height: i32) -> usize {
+        let max_val = if world_height <= 0 {
+            1u32
+        } else {
+            (world_height as u32) + 1
+        };
+        let bits = (32 - (max_val - 1).leading_zeros()) as usize;
+        if bits < 9 { 9 } else { bits }
+    }
+
+    /// Number of packed `i64` entries for a world of `world_height` blocks.
+    #[inline]
+    #[must_use]
+    pub const fn longs_for_height(world_height: i32) -> usize {
+        let bits = Self::bits_for_height(world_height);
+        256usize.div_ceil(64 / bits)
+    }
+
+    /// Whether `len` is a valid packed heightmap long-array length (`37`, `43`, or `52`).
+    #[inline]
+    #[must_use]
+    pub const fn is_valid_longs(len: usize) -> bool {
+        matches!(len, 37 | 43 | 52)
+    }
+
+    /// Derives `(bits_per_entry, values_per_long)` from a stored heightmap slice length.
+    #[inline]
+    #[must_use]
+    pub const fn layout_for_longs(longs: usize) -> (usize, usize) {
+        match longs {
+            43 => (10, 6),
+            52 => (11, 5),
+            _ => (9, 7),
+        }
+    }
+
+    /// Allocates empty heightmap arrays sized for `world_height` blocks.
+    #[must_use]
+    pub fn for_height(world_height: i32) -> Self {
+        let longs = Self::longs_for_height(world_height);
+        Self {
+            world_surface: Some(vec![0; longs].into_boxed_slice()),
+            motion_blocking: Some(vec![0; longs].into_boxed_slice()),
+            motion_blocking_no_leaves: Some(vec![0; longs].into_boxed_slice()),
+        }
+    }
 
     pub fn set(&mut self, heightmap: ChunkHeightmapType, x: i32, z: i32, height: i32, min_y: i32) {
         let data = match heightmap {
@@ -286,23 +336,24 @@ impl ChunkHeightmaps {
         };
 
         let data = data.get_or_insert_with(|| vec![0; Self::LONGS].into_boxed_slice());
+        let (bits, per_long) = Self::layout_for_longs(data.len());
+        let entry_mask = (1u64 << bits) - 1;
 
         let local_x = (x & 15) as usize;
         let local_z = (z & 15) as usize;
         let column_idx = local_z * 16 + local_x;
 
         // In Minecraft 1.16+, height is stored as (y - min_y + 1). 0 means below min_y.
-        // It uses 9 bits per value, packed such that they do not cross u64 boundaries.
-        // 64 / 9 = 7 values per u64.
+        // Values are bit-packed without crossing u64 boundaries.
         let val = (height - min_y + 1).max(0) as u64;
 
-        let array_idx = column_idx / 7;
-        let shift = (column_idx % 7) * 9;
+        let array_idx = column_idx / per_long;
+        let shift = (column_idx % per_long) * bits;
 
-        let mask = 0x1FFu64 << shift;
+        let mask = entry_mask << shift;
 
         let mut current = data[array_idx] as u64;
-        current = (current & !mask) | ((val & 0x1FF) << shift);
+        current = (current & !mask) | ((val & entry_mask) << shift);
         data[array_idx] = current as i64;
     }
 
@@ -317,16 +368,18 @@ impl ChunkHeightmaps {
         let Some(data) = data else {
             return min_y - 1;
         };
+        let (bits, per_long) = Self::layout_for_longs(data.len());
+        let entry_mask = (1u64 << bits) - 1;
 
         let local_x = (x & 15) as usize;
         let local_z = (z & 15) as usize;
         let column_idx = local_z * 16 + local_x;
 
-        let array_idx = column_idx / 7;
-        let shift = (column_idx % 7) * 9;
+        let array_idx = column_idx / per_long;
+        let shift = (column_idx % per_long) * bits;
 
         let current = data[array_idx] as u64;
-        let val = (current >> shift) & 0x1FF;
+        let val = (current >> shift) & entry_mask;
 
         (val as i32) + min_y - 1
     }
@@ -966,7 +1019,7 @@ impl ChunkData {
     //TODO: Tracking heightmaps update.
     pub fn calculate_heightmap(&self) -> ChunkHeightmaps {
         let highest_non_empty_subchunk = self.get_highest_non_empty_subchunk();
-        let mut heightmaps = ChunkHeightmaps::default();
+        let mut heightmaps = ChunkHeightmaps::for_height((self.section.count * 16) as i32);
 
         for x in 0..16 {
             for z in 0..16 {

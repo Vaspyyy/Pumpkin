@@ -200,7 +200,7 @@ impl ChunkData {
 
     #[allow(clippy::too_many_lines)]
     pub fn internal_to_pump_bytes(&self) -> Bytes {
-        const PUMP_CHUNK_VERSION: u8 = 1;
+        const PUMP_CHUNK_VERSION: u8 = 2;
         pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkIoSerializePump);
 
         let is_light_correct = self.light_populated.load(Ordering::Relaxed);
@@ -239,18 +239,19 @@ impl ChunkData {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        let expected_hm_longs = ChunkHeightmaps::longs_for_height((self.section.count * 16) as i32);
         let ws = heightmap_lock
             .world_surface
             .as_deref()
-            .filter(|a| a.len() == ChunkHeightmaps::LONGS);
+            .filter(|a| a.len() == expected_hm_longs);
         let mb = heightmap_lock
             .motion_blocking
             .as_deref()
-            .filter(|a| a.len() == ChunkHeightmaps::LONGS);
+            .filter(|a| a.len() == expected_hm_longs);
         let mbnl = heightmap_lock
             .motion_blocking_no_leaves
             .as_deref()
-            .filter(|a| a.len() == ChunkHeightmaps::LONGS);
+            .filter(|a| a.len() == expected_hm_longs);
         let has_custom = !custom_data.is_empty();
         let has_preserved = !preserved_tags.is_empty();
 
@@ -289,8 +290,8 @@ impl ChunkData {
         let fluid_ticks = self.fluid_ticks.to_vec();
 
         // Pre-compute exact serialized payload length to eliminate repeated Vec reallocations.
-        let mut exact_len: usize = 31 + 2 + 4 + 4 + 4;
-        exact_len += [ws, mb, mbnl].into_iter().flatten().count() * ChunkHeightmaps::LONGS * 8;
+        let mut exact_len: usize = 31 + 1 + 2 + 4 + 4 + 4;
+        exact_len += [ws, mb, mbnl].into_iter().flatten().count() * expected_hm_longs * 8;
         for i in 0..self.section.count {
             exact_len += block_lock[i].pump_binary_size();
             exact_len += biome_lock[i].pump_binary_size();
@@ -324,6 +325,7 @@ impl ChunkData {
         out.put_u8(status_u8);
         out.put_u8(flags);
         out.put_u64(self.inhabited_time.load(Ordering::Relaxed));
+        out.put_u8(expected_hm_longs as u8);
 
         for hm in [ws, mb, mbnl].into_iter().flatten() {
             for &val in hm {
@@ -422,7 +424,7 @@ impl ChunkData {
 
         let mut buf = &chunk_data[4..];
         let version = buf.get_u8();
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err(ChunkParsingError::ErrorDeserializingChunk(format!(
                 "Unsupported pump chunk version {version}"
             )));
@@ -442,6 +444,21 @@ impl ChunkData {
         let status_u8 = buf.get_u8();
         let flags = buf.get_u8();
         let inhabited_time = buf.get_u64();
+        let hm_longs = if version >= 2 {
+            if buf.remaining() < 1 {
+                return Err(ChunkParsingError::ErrorDeserializingChunk(
+                    "Unexpected EOF reading heightmap length".into(),
+                ));
+            }
+            usize::from(buf.get_u8())
+        } else {
+            ChunkHeightmaps::LONGS
+        };
+        if !ChunkHeightmaps::is_valid_longs(hm_longs) {
+            return Err(ChunkParsingError::ErrorDeserializingChunk(format!(
+                "Invalid pump heightmap length {hm_longs}"
+            )));
+        }
 
         let status = match status_u8 {
             1 => ChunkStatus::StructureStarts,
@@ -462,13 +479,13 @@ impl ChunkData {
                 if !present {
                     return Ok(None);
                 }
-                if buf.remaining() < ChunkHeightmaps::LONGS * 8 {
+                if buf.remaining() < hm_longs * 8 {
                     return Err(ChunkParsingError::ErrorDeserializingChunk(
                         "Unexpected EOF reading heightmap".into(),
                     ));
                 }
-                let mut hm = Vec::with_capacity(ChunkHeightmaps::LONGS);
-                for _ in 0..ChunkHeightmaps::LONGS {
+                let mut hm = Vec::with_capacity(hm_longs);
+                for _ in 0..hm_longs {
                     hm.push(buf.get_i64());
                 }
                 Ok(Some(hm.into_boxed_slice()))

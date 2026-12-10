@@ -35,14 +35,20 @@ pub fn write_chunk_data(
             Ok(())
         };
 
-        write_heightmap(1, heightmaps.world_surface.as_deref().unwrap_or(&[0; 37]))?;
-        write_heightmap(4, heightmaps.motion_blocking.as_deref().unwrap_or(&[0; 37]))?;
+        let fallback_len = pumpkin_world::chunk::ChunkHeightmaps::longs_for_height(
+            (chunk.section.count * 16) as i32,
+        );
+        let fallback_zeros = [0i64; 52];
+        let fallback = &fallback_zeros[..fallback_len.min(fallback_zeros.len())];
+
+        write_heightmap(1, heightmaps.world_surface.as_deref().unwrap_or(fallback))?;
+        write_heightmap(4, heightmaps.motion_blocking.as_deref().unwrap_or(fallback))?;
         write_heightmap(
             5,
             heightmaps
                 .motion_blocking_no_leaves
                 .as_deref()
-                .unwrap_or(&[0; 37]),
+                .unwrap_or(fallback),
         )?;
     } else {
         let mut comp = pumpkin_nbt::compound::NbtCompound::new();

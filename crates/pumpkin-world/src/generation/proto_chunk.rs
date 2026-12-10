@@ -305,11 +305,15 @@ impl ProtoChunk {
 
         let (generation_height, generation_bottom_y, sea_level) = match generator {
             super::generator::WorldGenerator::Noise(noise_gen) => {
-                let shape = noise_gen
-                    .settings
-                    .shape
-                    .trim_height(bottom_y, (dimension.min_y + dimension.height) as u16);
-                (shape.height, shape.min_y, noise_gen.settings.sea_level)
+                if noise_gen.continental.is_some() {
+                    (height, bottom_y, noise_gen.settings.sea_level)
+                } else {
+                    let shape = noise_gen
+                        .settings
+                        .shape
+                        .trim_height(bottom_y, (dimension.min_y + dimension.height) as u16);
+                    (shape.height, shape.min_y, noise_gen.settings.sea_level)
+                }
             }
             super::generator::WorldGenerator::Flat(_)
             | super::generator::WorldGenerator::Custom(_) => (height, bottom_y, 63),
