@@ -305,16 +305,10 @@ pub fn carve(chunk: &mut ProtoChunk, generator: &VanillaGenerator) {
             &surface_config,
             &generator.surface_height_cache,
         );
-        let carver_aquifer = generator.settings.aquifers_enabled.then(|| {
-            CarverAquiferSampler::new_for_carving(
-                chunk_x,
-                chunk_z,
-                &generator.base_router,
-                &generator.random_config,
-                generator.settings,
-                existing_aquifer,
-            )
-        });
+        // Phase 7 unchained: skip constructing full WorldAquiferSampler during carving;
+        // carvers fill below lava_level with lava and carve dry interconnected caves above.
+        let _ = existing_aquifer;
+        let carver_aquifer = None;
 
         let mut context = CarvingContext {
             min_y: generator.dimension.min_y as i8,

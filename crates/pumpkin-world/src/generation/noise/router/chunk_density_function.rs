@@ -362,25 +362,69 @@ impl MutableChunkNoiseFunctionComponentImpl for Interpolated {
         } else if volume.is_block_step() {
             self.sample_with_block_step(component_stack, buffer, volume);
         } else {
-            let block_volume = DensityVolume::with_block_step(
-                volume.size_x * volume.step_block_x as usize,
-                volume.size_y * volume.step_block_y as usize,
-                volume.size_z * volume.step_block_z as usize,
-                volume.min_block_x,
-                volume.min_block_y,
-                volume.min_block_z,
+            // Direct trilinear interpolation onto any strided volume (e.g. 4x4x4) without
+            // allocating or expanding an intermediate 1x1x1 block buffer.
+            let min_cell_x = volume.min_block_x.div_euclid(self.cell_size_xz);
+            let min_cell_y = volume.min_block_y.div_euclid(self.cell_size_y);
+            let min_cell_z = volume.min_block_z.div_euclid(self.cell_size_xz);
+            let max_block_x = volume.max_block_x();
+            let max_block_y = volume.max_block_y();
+            let max_block_z = volume.max_block_z();
+            let corner_count = |min_cell: i32, max_block: i32, cell_size: i32| {
+                let count = (max_block.div_euclid(cell_size) - min_cell + 1) as usize;
+                if max_block.rem_euclid(cell_size) == 0 {
+                    count
+                } else {
+                    count + 1
+                }
+            };
+            let cell_volume = DensityVolume::new(
+                corner_count(min_cell_x, max_block_x, self.cell_size_xz),
+                corner_count(min_cell_y, max_block_y, self.cell_size_y),
+                corner_count(min_cell_z, max_block_z, self.cell_size_xz),
+                min_cell_x * self.cell_size_xz,
+                min_cell_y * self.cell_size_y,
+                min_cell_z * self.cell_size_xz,
+                self.cell_size_xz,
+                self.cell_size_y,
+                self.cell_size_xz,
             );
-            let mut blocks = DensityBuffer::acquire(&block_volume);
-            self.sample_with_block_step(component_stack, &mut blocks, &block_volume);
+            let mut corners = DensityBuffer::acquire(&cell_volume);
+            ChunkNoiseFunctionComponent::sample_volume_from_stack(
+                &mut component_stack[..=self.input_index],
+                &mut corners,
+                &cell_volume,
+            );
+            let max_cx = cell_volume.size_x - 1;
+            let max_cy = cell_volume.size_y - 1;
+            let max_cz = cell_volume.size_z - 1;
             for z in 0..volume.size_z {
+                let bz = volume.block_z(z);
+                let cz = (bz.div_euclid(self.cell_size_xz) - min_cell_z) as usize;
+                let nz = (cz + 1).min(max_cz);
+                let az = bz.rem_euclid(self.cell_size_xz) as f32 * self.cell_size_xz_inv;
                 for x in 0..volume.size_x {
+                    let bx = volume.block_x(x);
+                    let cx = (bx.div_euclid(self.cell_size_xz) - min_cell_x) as usize;
+                    let nx = (cx + 1).min(max_cx);
+                    let ax = bx.rem_euclid(self.cell_size_xz) as f32 * self.cell_size_xz_inv;
+                    let base_00 = cell_volume.index_unchecked(cx, 0, cz);
+                    let base_10 = cell_volume.index_unchecked(nx, 0, cz);
+                    let base_01 = cell_volume.index_unchecked(cx, 0, nz);
+                    let base_11 = cell_volume.index_unchecked(nx, 0, nz);
+                    let out_base = volume.index_unchecked(x, 0, z);
                     for y in 0..volume.size_y {
-                        buffer[volume.index_unchecked(x, y, z)] = blocks[block_volume
-                            .index_unchecked(
-                                x * volume.step_block_x as usize,
-                                y * volume.step_block_y as usize,
-                                z * volume.step_block_z as usize,
-                            )];
+                        let by = volume.block_y(y);
+                        let cy = (by.div_euclid(self.cell_size_y) - min_cell_y) as usize;
+                        let ny = (cy + 1).min(max_cy);
+                        let ay = by.rem_euclid(self.cell_size_y) as f32 * self.cell_size_y_inv;
+                        let v00 = lerp(az, corners[base_00 + cy], corners[base_01 + cy]);
+                        let v01 = lerp(az, corners[base_00 + ny], corners[base_01 + ny]);
+                        let v10 = lerp(az, corners[base_10 + cy], corners[base_11 + cy]);
+                        let v11 = lerp(az, corners[base_10 + ny], corners[base_11 + ny]);
+                        let v_0 = lerp(ax, v00, v10);
+                        let v_1 = lerp(ax, v01, v11);
+                        buffer[out_base + y] = lerp(ay, v_0, v_1);
                     }
                 }
             }

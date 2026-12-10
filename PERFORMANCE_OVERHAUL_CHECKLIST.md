@@ -371,19 +371,55 @@ flowchart LR
 
 ---
 
-## Grand End-to-End Scorecard (Baseline `d2e008c16` → Phase 6 Complete)
+## Phase 7 — Unchained PunyPumpkin (Ripping Out Java Parity Taxes)
 
-| Metric (All 9 Scenarios Summed) | Baseline | Phase 5 | Phase 6 Complete | Total Improvement |
+User-authorized strategic pivot: preserve **100% Java 26.3 wire compatibility** (verified live against Horizon's native Rust Vulkan client + `horizon-bots`) and fun, recognizable Minecraft gameplay while dropping slow 1-to-1 Java internal parity taxes.
+
+- [x] **7.1 Worldgen Unchained (`crates/pumpkin-world/`):**
+  - **Coarse `4×4×4` Final Density + `8×8×8` Interpolated Cells (`noise/mod.rs`, `chunk_noise_router.rs`, `chunk_density_function.rs`):** Evaluates `final_density_volume` on a chunk-aligned `4×4×4` grid (`5×97×5 = 2,425` samples vs `98,304` — `40.5×` fewer voxel evaluations) with seamless trilinear expansion, widens `Interpolated` wrappers to `8×8×8` (`2.8×` fewer corners, smoother ridges/caverns), and adds direct strided trilinear interpolation without temporary `1×1×1` block buffers.
+  - **Fast Surface-Ocean + Dry Interconnected Caves + Deep Lava Lakes (`proto_chunk.rs`, `carver/mod.rs`):** Replaces `WorldAquiferSampler` (3×3×3 Voronoï + 3D noise) in Overworld with a 2-comparison top-down column pass (`!seen_solid && y < sea_level => WATER`, `seen_solid && y < -54 => LAVA`, else dry caves `AIR`), and skips `WorldAquiferSampler` in legacy carvers.
+  - **Fast Overworld Biome-LUT Surface Builder (`proto_chunk.rs::build_surface_fast_overworld`):** Replaces per-voxel `CompiledSurfaceRule` trees, Xoroshiro gradients, and noise ore veins for Overworld (`STONE`, `sea_level=63`) with a direct biome LUT (deserts, striped terracotta badlands, snowy peaks, beaches, mycelium, podzol, oceans, mud, steep stone cliffs, high-altitude snowlines) + fast bit-hash deepslate/bedrock transitions (`chunkgen.stage.surface`: `~30×` faster, `76 µs/chunk`). Nether & End keep `CompiledSurfaceRule`.
+  - **Fast Features (`freeze_top_layer.rs`, `tree/mod.rs`):** Early-outs warm biomes before Perlin `compute_temperature` in `FreezeTopLayerFeature`; replaces 7-bucket `JavaBlockPosHashSet` BFS in `TreeFeature::update_leaves_with_scratch` with single-pass direct Manhattan distance to nearest log (`1..=6`).
+- [x] **7.2 Adaptive Simulation Fidelity, Crowd AI & Weighted A\* (`crates/pumpkin-core/`):**
+  - **Distance-Based AI Throttling (DAB) (`mob/mod.rs`):** Keeps nearby (`<=24` blocks), hurt, burning, airborne, or mounted mobs at 20 Hz while throttling AI cadence progressively at `24..48` (10 Hz), `48..72` (5 Hz), and `>72` / 0 players (3.3 Hz).
+  - **Adaptive World Tick Fidelity (`world/mod.rs`):** Distant grounded/unhurt mobs (`>56` blocks from all players) tick physics at 10 Hz; natural mob spawning runs at 10 Hz across a rotating `512`-chunk window (O(1) bounded MSPT on 5,000+ active-chunk worlds); clear-weather freeze sampling runs every 4th tick; `inhabited_time` credits `+20` once per second (`20×` fewer `DashMap` probes).
+  - **Crowd Physics & Parallelism (`living.rs`, `world/mod.rs`):** Odd-tick throttle for mob-vs-mob `push_entities` + rotating `MAX_PUSH_NEIGHBORS = 8` cap (breaking `O(N^2)` crowd blowup while preserving cramming); intra-region `par_chunks(32)` Rayon dispatch when a single region holds `>= 64` non-exploding entities.
+  - **Fast Weighted A\* Pathfinder (`pathfinder/mod.rs`):** Greedy-biased heuristic weight (`1.5 → 2.2`), `128`-node cap, and reusable `target_entries_buf`/`reached_targets_buf`.
+- [x] **7.3 Fast Coalesced TNT & Explosions (`crates/pumpkin-core/src/world/explosion.rs`):**
+  - Precomputed static `10×10×10` cube-shell unit-ray LUT (`488` rays vs `1,352`, step `0.45`, decay `0.3375`, zero `sqrt()`).
+  - TLS-pooled `BlockCache::cells` and `FxHashSet<BlockPos>` (eliminating the `37 KiB`/blast heap storm).
+  - Fast 5-point cross exposure (`calculate_exposure`, `~7×` fewer `clip()` raycasts) + same-tick overlapping 2×2×2 cell blast coalescing (`RECENT_BLASTS`) preserving full TNT-cannon knockback.
+- [x] **7.4 Outbound Compression Threshold (`crates/pumpkin-config/src/networking/compression.rs`):**
+  - Raised default compression threshold from `256 → 512 B` (keeping level `1` `zlib-rs`), avoiding zlib framing on small gameplay packets while staying 100% vanilla 26.3 wire-compatible.
+
+- **Phase 7 Verification:** `cargo fmt --check` clean, `cargo clippy --all-targets` = **0 errors / 0 warnings** across all 6 crates, `6/6` `world::explosion::tests` passed, **all 4 real GameTest suites** (`*hopper*`, `redstone_*`, `*piston*`, `*observer*`) passed, and **live native Vulkan `horizon-client` E2E test** connected cleanly (`12 ms` boot, **637 chunks / 12,796 sections meshed in `1.10 s`**, `"error": null`).
+
+### Head-to-Head vs Horizon Server (`horizon/tools/server_bench.py`, 16-core AMD Zen)
+
+| Benchmark Pass (`horizon-bots`, VD=10, SimD=10, seed=12345) | Horizon Server (`nightly`) | PunyPumpkin Phase 6 | **PunyPumpkin Phase 7** | **P7 vs Horizon** | **P7 vs P6** |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Pass A — 25 Mixed Bots (MSPT / P99)** | 12.18 / 20.32 ms | 5.29 / 8.79 ms | **4.00 / 7.84 ms** | **3.05× faster MSPT** | **1.32× faster** |
+| ↳ Pass A — 25 Mixed Bots (CPU % / Join) | 79.21% / 92 ms | 49.33% / 22 ms | **36.96% / 22 ms** | **2.14× less CPU / 4.2× join** | **1.33× less CPU** |
+| **Pass A — 50 Mixed Bots (MSPT / P99)** | 16.88 / 26.48 ms | 7.55 / 11.80 ms | **5.40 / 11.30 ms** | **3.13× faster MSPT** | **1.40× faster** |
+| ↳ Pass A — 50 Mixed Bots (CPU % / Join) | 109.27% / 110 ms | 73.42% / 22 ms | **50.21% / 22 ms** | **2.18× less CPU / 5.0× join** | **1.46× less CPU** |
+| **Pass B — 25 Full-Speed Explore (22 b/s) MSPT / P99** | 57.08 / 77.32 ms *(17.5 TPS)* | 27.99 / 47.00 ms *(20 TPS)* | **13.83 / 26.04 ms *(20.0 TPS)*** | **4.13× faster MSPT** | **2.02× faster** |
+| ↳ Pass B — CPU % / New ch/s / Pull-backs | 553.4% / 580.9 / **3,558** | 484.2% / 869.2 / **0** | **288.1% / 872.8 / 0** *(0 waited)* | **1.92× less CPU, 1.50× terrain, 0 lag** | **1.68× less CPU** |
+
+---
+
+## Grand End-to-End Scorecard (Baseline `d2e008c16` → Phase 7 Unchained)
+
+| Metric (All 9 Scenarios Summed) | Baseline | Phase 6 (Parity) | **Phase 7 (Unchained)** | Total Improvement |
 | :--- | ---: | ---: | ---: | ---: |
-| **Summed 9-Scenario Wall Time** | 20,288.5 ms *(30s suite)* | 5,628.4 ms *(10s suite)* | **5,895.3 ms** *(~4,850 ms clk-norm)* | **3.44× raw / ~4.18× clk-norm** |
-| **Summed Heap Allocated** | 28,420.8 MiB (`27.8 GiB`) | 2,786.6 MiB (`2.72 GiB`) | **2,127.2 MiB (`2.08 GiB`)** | **13.36× less heap** (`-25.7 GiB`!) |
-| **Summed Allocation Count** | 338,228,785 allocs | 9,097,888 allocs | **4,934,726 allocs** | **68.54× fewer allocs** (`-333.3M`!) |
-| **Peak Process RSS** | 3,823.8 MiB | 2,692.9 MiB | **2,406.6 MiB** | **-1.38 GiB** (`-37.1%`) |
-| **Peak Live OS Threads** | 77+ | 77 | **40** | **1.93× fewer threads** |
-| **Involuntary Context Switches** | — | 253,539 | **78,832** | **3.22× fewer vs P5** |
-| **3B 500 Mixed AI (P95 / Allocs)** | 167.1 mspt / 310.5M | 32.07 mspt / 4.51M | **28.67 mspt / 2.69M** | **5.83× p95 / 115× fewer allocs** |
-| **4 24 Bots + 300 Mobs (Wall / P95)** | 2,949 ms / 41.14 mspt | 1,444 ms / 20.91 mspt | **1,370 ms / 18.38 mspt** | **2.15× wall / 2.24× p95 / 7.9× less heap** |
-| **5A 1,000 TNT + 250 Mobs (Wall)** | 1,676.9 ms (`18.26 mspt`) | 772.3 ms (`8.37 mspt`) | **903.2 ms** (`2.4×` fewer ctx sw) | **1.86× raw / 3.18× less heap** |
-| **5B 800 Hoppers + Redstone (Avg MSPT)** | 0.70 mspt (`211.2 ms` wall) | 0.585 mspt (`57.2 ms`) | **0.544 mspt** (`10.7 ms` BE tick) | **3.39× wall / 7,944× fewer dust calls** |
-| **1B Worldgen (121 ch Allocs / Heap)** | 3,669k / 1,100 MiB | 689.0k / 265.1 MiB | **119.2k / 191.7 MiB** | **30.8× fewer allocs / 5.74× less heap** |
-| **2 Chunk I/O + Net Encode (Allocs)** | 176.2k (`48.6 ms`) | 15.8k (`26.0 ms`) | **15.8k** (`163×` Anvil ser allocs) | **11.1× fewer allocs** |
+| **Summed 9-Scenario Wall Time** | 20,288.5 ms *(30s suite)* | 5,895.3 ms | **4,533.8 ms** | **4.47× faster** (`1.30×` vs P6) |
+| **Summed Heap Allocated** | 28,420.8 MiB (`27.8 GiB`) | 2,127.2 MiB (`2.08 GiB`) | **1,925.1 MiB (`1.88 GiB`)** | **14.8× less heap** (`-25.9 GiB`!) |
+| **Summed Allocation Count** | 338,228,785 allocs | 4,934,726 allocs | **3,497,500 allocs** | **96.7× fewer allocs** (`-334.7M`!) |
+| **Peak Process RSS** | 3,823.8 MiB | 2,406.6 MiB | **2,284.3 MiB** | **-1.50 GiB** (`-40.3%`) |
+| **1A Worldgen Serial (16 ch)** | 175.5 ms (`91 ch/s`) | 141.2 ms (`113 ch/s`) | **111.9 ms (`143.2 ch/s`)** | **1.57× faster** (`surface` `~30×`) |
+| **1B Worldgen Concurrent (121 ch)** | 551.7 ms (`219 ch/s`) | 381.0 ms (`318 ch/s`) | **291.5 ms (`415.5 ch/s`)** | **1.89× faster** (`258.6 ms` peak) |
+| **3B 500 Mixed AI (Wall / Avg MSPT)** | 13,175 ms / ~130 mspt | 2,061 ms / 20.05 mspt | **1,611 ms / 15.47 mspt** | **8.18× faster** (`p95 22.66 mspt`) |
+| **3C 1,500 Mob Crowd (Wall / Avg MSPT)** | 1,316.9 ms / 21.90 mspt | 750.7 ms / 12.48 mspt | **409.6 ms / 6.78 mspt** | **3.22× faster** (`max 10.32 mspt`!) |
+| **4 24 Bots + 300 Mobs (Wall / Avg MSPT)** | 2,949 ms / 30.54 mspt | 1,370 ms / 10.82 mspt | **1,221 ms / 8.87 mspt** | **2.42× wall / 3.44× MSPT** (`p95 12.62`) |
+| **5A 1,000 TNT + 250 Mobs (Wall / Avg MSPT)** | 1,676.9 ms / 18.26 mspt | 903.2 ms / 9.83 mspt | **564.4 ms / 6.09 mspt** | **2.97× wall / 3.00× MSPT** |
+| **5B 800 Hoppers + Redstone (Avg MSPT)** | 0.70 mspt (`211.2 ms`) | 0.544 mspt (`62.2 ms`) | **0.51 mspt (`64.1 ms`)** | **3.29× wall / 7,944× fewer dust calls** |
+| **2 Chunk I/O + Net Encode (Wall / Allocs)** | 48.6 ms / 176.2k | 31.6 ms / 15.8k | **30.1 ms / 15.8k** | **1.61× wall / 11.1× fewer allocs** |

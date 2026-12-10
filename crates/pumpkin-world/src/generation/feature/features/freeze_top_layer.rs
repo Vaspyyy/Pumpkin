@@ -28,28 +28,39 @@ impl FreezeTopLayerFeature {
                 let z = origin_z + dz;
 
                 let y = chunk.top_motion_blocking_block_height_exclusive(x, z);
-                let below_y = y - 1;
+                let biome = chunk.get_biome_for_terrain_gen(x, y, z);
+                let base_temp = biome.weather.base_temperature();
 
+                // Fast skip: warm biomes cannot freeze water or form snow unless very high.
+                let min_possible_temp = base_temp - 0.06 - ((y - 80).max(0) as f32 * 0.0016);
+                if base_temp > 0.15
+                    && (!biome.weather.has_precipitation() || min_possible_temp >= 0.15)
+                {
+                    continue;
+                }
+
+                let below_y = y - 1;
                 let top_vec = BlockPos::new(x, y, z).0;
                 let below_vec = BlockPos::new(x, below_y, z).0;
                 let below = GenerationCache::get_block_state(chunk, &below_vec);
                 let below_block = below.to_block_id();
 
-                let biome = chunk.get_biome_for_terrain_gen(x, y, z);
-
                 // Freeze check
-                if biome.weather.base_temperature() <= 0.15 && below_block == BlockId::WATER {
+                if base_temp <= 0.15 && below_block == BlockId::WATER {
                     chunk.set_block_state(&below_vec, Block::ICE.default_state);
                     continue;
                 }
 
                 // Snow check
+                if !biome.weather.has_precipitation() {
+                    continue;
+                }
                 let top_temp =
                     biome
                         .weather
                         .compute_temperature(x as f64, y, z as f64, chunk.get_sea_level());
 
-                if biome.weather.has_precipitation() && top_temp < 0.15 {
+                if top_temp < 0.15 {
                     let top_raw = GenerationCache::get_block_state(chunk, &top_vec);
                     // topPos must be air; belowPos must not be air (something to stand on)
                     // with a full top face (unless overridden), in darkness (vanilla

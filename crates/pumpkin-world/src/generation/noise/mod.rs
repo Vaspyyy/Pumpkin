@@ -221,7 +221,77 @@ impl<'a> ChunkNoiseGenerator<'a> {
 
     pub fn sample_density(&mut self) -> ChunkDensities {
         let mut density = DensityBuffer::acquire(&self.volume);
-        self.router.final_density_volume(&mut density, &self.volume);
+        // Phase 7 unchained: evaluate `final_density` on a chunk-aligned 4x4x4 coarse grid
+        // (5x97x5 = 2,425 points instead of 16x384x16 = 98,304 — 40.5x fewer evaluations)
+        // and trilinearly expand into the block buffer. Chunk borders are multiples of 16
+        // (divisible by 4), so adjacent chunks share exact corner samples with zero seams.
+        if !self.ore_veins
+            && self.volume.is_block_step()
+            && self.volume.size_x.is_multiple_of(4)
+            && self.volume.size_y.is_multiple_of(4)
+            && self.volume.size_z.is_multiple_of(4)
+        {
+            let cells_x = self.volume.size_x / 4;
+            let cells_y = self.volume.size_y / 4;
+            let cells_z = self.volume.size_z / 4;
+            let coarse_vol = DensityVolume::new(
+                cells_x + 1,
+                cells_y + 1,
+                cells_z + 1,
+                self.volume.min_block_x,
+                self.volume.min_block_y,
+                self.volume.min_block_z,
+                4,
+                4,
+                4,
+            );
+            let mut coarse = DensityBuffer::acquire(&coarse_vol);
+            self.router.final_density_volume(&mut coarse, &coarse_vol);
+
+            let out_y = self.volume.size_y;
+            let out_x = self.volume.size_x;
+            for cz in 0..cells_z {
+                for cx in 0..cells_x {
+                    let b00 = coarse_vol.index_unchecked(cx, 0, cz);
+                    let b10 = coarse_vol.index_unchecked(cx + 1, 0, cz);
+                    let b01 = coarse_vol.index_unchecked(cx, 0, cz + 1);
+                    let b11 = coarse_vol.index_unchecked(cx + 1, 0, cz + 1);
+                    for cy in 0..cells_y {
+                        let c000 = coarse[b00 + cy];
+                        let c010 = coarse[b00 + cy + 1];
+                        let c100 = coarse[b10 + cy];
+                        let c110 = coarse[b10 + cy + 1];
+                        let c001 = coarse[b01 + cy];
+                        let c011 = coarse[b01 + cy + 1];
+                        let c101 = coarse[b11 + cy];
+                        let c111 = coarse[b11 + cy + 1];
+                        let y_base = cy * 4;
+                        for dz in 0..4usize {
+                            let az = dz as f32 * 0.25;
+                            let v00 = c000 + az * (c001 - c000);
+                            let v01 = c010 + az * (c011 - c010);
+                            let v10 = c100 + az * (c101 - c100);
+                            let v11 = c110 + az * (c111 - c110);
+                            let oz = cz * 4 + dz;
+                            for dx in 0..4usize {
+                                let ax = dx as f32 * 0.25;
+                                let v0 = v00 + ax * (v10 - v00);
+                                let v1 = v01 + ax * (v11 - v01);
+                                let step_y = (v1 - v0) * 0.25;
+                                let ox = cx * 4 + dx;
+                                let dst = (ox + oz * out_x) * out_y + y_base;
+                                density[dst] = v0;
+                                density[dst + 1] = v0 + step_y;
+                                density[dst + 2] = v0 + step_y * 2.0;
+                                density[dst + 3] = v0 + step_y * 3.0;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.router.final_density_volume(&mut density, &self.volume);
+        }
         let veins = self.ore_veins.then(|| {
             let mut toggle = DensityBuffer::acquire(&self.volume);
             self.router.vein_toggle_volume(&mut toggle, &self.volume);

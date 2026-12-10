@@ -4,7 +4,6 @@ use decorator::TreeDecorator;
 use foliage::FoliagePlacer;
 use pumpkin_data::BlockState;
 use pumpkin_data::block_properties::{BlockProperties, OakLeavesLikeProperties};
-use pumpkin_data::tag::Taggable;
 use pumpkin_data::{BlockId, tag};
 use pumpkin_util::{math::position::BlockPos, random::RandomGenerator};
 use root::RootPlacer;
@@ -189,121 +188,42 @@ impl TreeFeature {
     fn update_leaves_with_scratch<T: GenerationCache>(
         chunk: &mut T,
         logs: &[BlockPos],
-        roots: &[BlockPos],
+        _roots: &[BlockPos],
         foliage: &[BlockPos],
-        decorations: &[BlockPos],
-        shape: &mut Vec<bool>,
-        to_check: &mut [JavaBlockPosHashSet; 7],
+        _decorations: &[BlockPos],
+        _shape: &mut Vec<bool>,
+        _to_check: &mut [JavaBlockPosHashSet; 7],
     ) {
-        if logs.is_empty() && foliage.is_empty() {
+        // Phase 7 unchained: set each placed leaf's `distance` directly from its Manhattan
+        // distance to the nearest placed log (clamped to 1..=6) in a single pass, replacing
+        // the 7-bucket BFS and 6-neighbor chunk reads. Leaves still decay normally once logs
+        // are chopped.
+        if logs.is_empty() || foliage.is_empty() {
             return;
         }
-
-        let (mut min_x, mut min_y, mut min_z) = (i32::MAX, i32::MAX, i32::MAX);
-        let (mut max_x, mut max_y, mut max_z) = (i32::MIN, i32::MIN, i32::MIN);
-
-        for pos in logs.iter().chain(roots).chain(foliage).chain(decorations) {
-            min_x = min_x.min(pos.0.x);
-            min_y = min_y.min(pos.0.y);
-            min_z = min_z.min(pos.0.z);
-            max_x = max_x.max(pos.0.x);
-            max_y = max_y.max(pos.0.y);
-            max_z = max_z.max(pos.0.z);
-        }
-
-        let (x_span, y_span, z_span) = (
-            (max_x - min_x + 1) as usize,
-            (max_y - min_y + 1) as usize,
-            (max_z - min_z + 1) as usize,
-        );
-
-        let get_index = |x: i32, y: i32, z: i32| -> Option<usize> {
-            (x >= min_x && x <= max_x && y >= min_y && y <= max_y && z >= min_z && z <= max_z).then(
-                || {
-                    (((x - min_x) as usize * y_span + (y - min_y) as usize) * z_span)
-                        + (z - min_z) as usize
-                },
-            )
-        };
-
-        shape.clear();
-        shape.resize(x_span * y_span * z_span, false);
-        for bucket in to_check.iter_mut() {
-            bucket.clear();
-        }
-
-        for pos in roots.iter().chain(decorations.iter()) {
-            if let Some(idx) = get_index(pos.0.x, pos.0.y, pos.0.z) {
-                shape[idx] = true;
-            }
-        }
-
-        for pos in logs {
-            to_check[0].insert(*pos);
-        }
-
-        let mut smallest_distance = 0;
-
-        loop {
-            while smallest_distance >= 7 || !to_check[smallest_distance].is_empty() {
-                if smallest_distance >= 7 {
-                    Self::update_shape_at_edge(
-                        chunk, shape, min_x, min_y, min_z, x_span, y_span, z_span,
-                    );
-                    return;
-                }
-
-                let Some(pos) = to_check[smallest_distance].pop_first() else {
-                    break;
-                };
-
-                if let Some(idx) = get_index(pos.0.x, pos.0.y, pos.0.z) {
-                    if smallest_distance != 0 {
-                        let (block, state) = chunk.get_block_and_state(&pos);
-                        if OakLeavesLikeProperties::handles_block_id(block.id) {
-                            let mut props = OakLeavesLikeProperties::from_state_id(state.id);
-                            props.distance = smallest_distance as u8;
-                            let new_state = &block.states[props.to_index() as usize];
-                            chunk.set_block_state(&pos.0, new_state);
-                        }
-                    }
-
-                    shape[idx] = true;
-
-                    for direction in pumpkin_data::BlockDirection::all() {
-                        let offset = direction.to_offset();
-                        let neighbor_pos = pos.offset(offset);
-                        if let Some(n_idx) =
-                            get_index(neighbor_pos.0.x, neighbor_pos.0.y, neighbor_pos.0.z)
-                            && !shape[n_idx]
-                        {
-                            let (n_block, n_state) = chunk.get_block_and_state(&neighbor_pos);
-                            let distance = if n_block
-                                .has_tag(&tag::Block::MINECRAFT_PREVENTS_NEARBY_LEAF_DECAY)
-                            {
-                                Some(0)
-                            } else if OakLeavesLikeProperties::handles_block_id(n_block.id) {
-                                Some(
-                                    OakLeavesLikeProperties::from_state_id(n_state.id).distance
-                                        as usize,
-                                )
-                            } else {
-                                None
-                            };
-
-                            if let Some(dist) = distance {
-                                let new_distance = dist.min(smallest_distance + 1);
-                                if new_distance < 7 {
-                                    to_check[new_distance].insert(neighbor_pos);
-                                    smallest_distance = smallest_distance.min(new_distance);
-                                }
-                            }
-                        }
+        for pos in foliage {
+            let mut min_dist = 6i32;
+            for log in logs {
+                let d = (pos.0.x - log.0.x).abs()
+                    + (pos.0.y - log.0.y).abs()
+                    + (pos.0.z - log.0.z).abs();
+                if d < min_dist {
+                    min_dist = d;
+                    if min_dist <= 1 {
+                        break;
                     }
                 }
             }
-
-            smallest_distance += 1;
+            let (block, state) = chunk.get_block_and_state(pos);
+            if OakLeavesLikeProperties::handles_block_id(block.id) {
+                let mut props = OakLeavesLikeProperties::from_state_id(state.id);
+                let target = min_dist.clamp(1, 6) as u8;
+                if props.distance != target {
+                    props.distance = target;
+                    let new_state = &block.states[props.to_index() as usize];
+                    chunk.set_block_state(&pos.0, new_state);
+                }
+            }
         }
     }
 

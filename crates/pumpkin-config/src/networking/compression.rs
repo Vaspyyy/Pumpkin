@@ -45,7 +45,9 @@ pub struct CompressionInfo {
 impl Default for CompressionInfo {
     fn default() -> Self {
         Self {
-            threshold: 256,
+            // Phase 7 unchained: skip zlib overhead on small gameplay packets (<512 B)
+            // while keeping chunks compressed at fastest RFC 1950 zlib level 1.
+            threshold: 512,
             level: 1,
         }
     }

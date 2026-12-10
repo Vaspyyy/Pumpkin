@@ -270,15 +270,22 @@ fn generate_chunk_stack<'a>(
                     WrapperType::Interpolated {
                         cell_size_xz,
                         cell_size_y,
-                    } => ChunkNoiseFunctionComponent::Chunk(
-                        ChunkSpecificNoiseFunctionComponent::Interpolated(Interpolated::new(
-                            wrapper.input_index,
-                            cell_size_xz,
-                            cell_size_y,
-                            min_value,
-                            max_value,
-                        )),
-                    ),
+                    } => {
+                        // Phase 7 unchained: widen 4x8x4 interpolation cells to 8x8x8 so
+                        // chunk borders (multiples of 16) remain seamless while cutting
+                        // 3D noise corner evaluations ~2.8x and producing smoother ridges.
+                        let fast_xz = cell_size_xz.max(8);
+                        let fast_y = cell_size_y.max(8);
+                        ChunkNoiseFunctionComponent::Chunk(
+                            ChunkSpecificNoiseFunctionComponent::Interpolated(Interpolated::new(
+                                wrapper.input_index,
+                                fast_xz,
+                                fast_y,
+                                min_value,
+                                max_value,
+                            )),
+                        )
+                    }
                     WrapperType::Cache => ChunkNoiseFunctionComponent::Chunk(
                         ChunkSpecificNoiseFunctionComponent::Cache(Cache::new(
                             wrapper.input_index,

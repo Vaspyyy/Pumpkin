@@ -1081,7 +1081,8 @@ impl ProtoChunk {
 
         let affected_box = any_piece_bounding_box.map(|b| b.expand(24, 24, 24));
 
-        // Passed the newly mapped beardifier structures & junctions arrays independently!
+        // Phase 7 unchained: disable WorldAquiferSampler (3x3x3 Voronoi + 3D noise);
+        // `populate_noise` uses the fast top-down surface-ocean / dry-caves / deep-lava path.
         let mut noise_sampler = ChunkNoiseGenerator::new(
             &generator.base_router.noise,
             &generator.random_config,
@@ -1095,7 +1096,7 @@ impl ProtoChunk {
             ),
             generation_shape,
             sampler,
-            settings.aquifers_enabled,
+            false,
             false,
             beardifier_structures,
             beardifier_junctions,
@@ -1254,6 +1255,10 @@ impl ProtoChunk {
 
         let bottom_y = self.bottom_y() as i32;
         let chunk_height = self.height() as i32;
+        let sea_level = generator.settings.sea_level;
+        let default_fluid = generator.settings.default_fluid;
+        let fast_overworld_fluid = !ore_veins && default_fluid.id == Block::WATER.default_state.id;
+        let lava_state = Block::LAVA.default_state;
 
         // Pre-size `flat_block_map` up to the highest section that has any solid block or fluid.
         // We walk strictly top-down per column, so any out-of-bounds write reserves once per section.
@@ -1269,12 +1274,28 @@ impl ProtoChunk {
                 let mut hm_mb = self.flat_motion_blocking_height_map[hm_index];
                 let mut hm_mb_no_leaves = self.flat_motion_blocking_no_leaves_height_map[hm_index];
                 let mut hm_done = false;
+                let mut seen_solid = false;
                 let col_base = (x + z * volume.size_x) * volume.size_y;
 
                 for y in (0..volume.size_y).rev() {
                     let block_y = volume.block_y(y);
                     let density = densities.density[col_base + y];
-                    let block_state = if !ore_veins && density > 0.0 {
+                    let block_state = if fast_overworld_fluid {
+                        if density > 0.0 {
+                            seen_solid = true;
+                            default_block
+                        } else if !seen_solid {
+                            if block_y < sea_level {
+                                default_fluid
+                            } else {
+                                continue;
+                            }
+                        } else if block_y < -54 {
+                            lava_state
+                        } else {
+                            continue;
+                        }
+                    } else if !ore_veins && density > 0.0 {
                         default_block
                     } else if let Some(skip_y) = air_skip_above_y
                         && density <= 0.0
@@ -1433,6 +1454,223 @@ impl ProtoChunk {
         Biome::from_id(self.get_terrain_gen_biome_id(x, y, z)).unwrap_or(&Biome::PLAINS)
     }
 
+    /// Fast biome-LUT Overworld surface builder (Phase 7 unchained).
+    ///
+    /// Replaces per-voxel `CompiledSurfaceRule` evaluation, Xoroshiro gradients, and noise ore
+    /// veins with a direct column-biome lookup, steep cliff exposure, high-altitude snowline,
+    /// striped badlands terracotta, and fast bit-hash deepslate/bedrock transitions.
+    #[expect(clippy::too_many_lines)]
+    fn build_surface_fast_overworld(
+        &mut self,
+        surface_biomes: &SurfaceBiomeNeighborhood,
+        start_x: i32,
+        start_z: i32,
+        min_y: i8,
+    ) {
+        #[inline]
+        const fn fast_pos_hash(x: i32, y: i32, z: i32) -> u32 {
+            let h = (x as u32).wrapping_mul(374_761_393)
+                ^ (y as u32).wrapping_mul(668_265_263)
+                ^ (z as u32).wrapping_mul(2_147_483_647);
+            let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+            h ^ (h >> 16)
+        }
+
+        const TERRACOTTA_BANDS: [&Block; 8] = [
+            &Block::TERRACOTTA,
+            &Block::ORANGE_TERRACOTTA,
+            &Block::TERRACOTTA,
+            &Block::YELLOW_TERRACOTTA,
+            &Block::BROWN_TERRACOTTA,
+            &Block::RED_TERRACOTTA,
+            &Block::LIGHT_GRAY_TERRACOTTA,
+            &Block::WHITE_TERRACOTTA,
+        ];
+
+        let stone_id = Block::STONE.default_state.id;
+        let grass_id = Block::GRASS_BLOCK.default_state.id;
+        let dirt_id = Block::DIRT.default_state.id;
+        let sand_id = Block::SAND.default_state.id;
+        let sandstone_id = Block::SANDSTONE.default_state.id;
+        let red_sand_id = Block::RED_SAND.default_state.id;
+        let gravel_id = Block::GRAVEL.default_state.id;
+        let snow_block_id = Block::SNOW_BLOCK.default_state.id;
+        let mycelium_id = Block::MYCELIUM.default_state.id;
+        let podzol_id = Block::PODZOL.default_state.id;
+        let mud_id = Block::MUD.default_state.id;
+        let deepslate_id = Block::DEEPSLATE.default_state.id;
+        let bedrock_id = Block::BEDROCK.default_state.id;
+        let water_id = Block::WATER.default_state.id;
+        let lava_id = Block::LAVA.default_state.id;
+
+        let min_y_i32 = i32::from(min_y);
+        let chunk_height = i32::from(self.height());
+        let max_world_y = min_y_i32 + chunk_height - 1;
+        let map_len = self.flat_block_map.len();
+
+        for local_x in 0..16i32 {
+            for local_z in 0..16i32 {
+                let x = start_x + local_x;
+                let z = start_z + local_z;
+                let top_block = self.top_block_height_exclusive(local_x, local_z);
+                let max_y = top_block.min(max_world_y);
+                if max_y < min_y_i32 {
+                    continue;
+                }
+
+                let biome_id = self
+                    .get_terrain_gen_biome_id_from_neighborhood(surface_biomes, x, max_y, z)
+                    .unwrap_or(Biome::PLAINS.id);
+
+                // Cheap in-chunk slope estimate for dramatic stone cliff faces on mountains.
+                let hm_idx = Self::local_position_to_height_map_index(local_x, local_z);
+                let h_here = self.flat_surface_height_map[hm_idx];
+                let h_x = self.flat_surface_height_map
+                    [Self::local_position_to_height_map_index((local_x + 1).min(15), local_z)];
+                let h_z = self.flat_surface_height_map
+                    [Self::local_position_to_height_map_index(local_x, (local_z + 1).min(15))];
+                let is_steep = (h_here - h_x).abs() >= 4 || (h_here - h_z).abs() >= 4;
+
+                let (mut top_id, under_id, underwater_id, deep_id, surface_depth, is_badlands) =
+                    if biome_id == Biome::DESERT.id {
+                        (sand_id, sand_id, sand_id, sandstone_id, 4u8, false)
+                    } else if biome_id == Biome::BEACH.id || biome_id == Biome::SNOWY_BEACH.id {
+                        (sand_id, sand_id, sand_id, sandstone_id, 3u8, false)
+                    } else if biome_id == Biome::BADLANDS.id
+                        || biome_id == Biome::ERODED_BADLANDS.id
+                        || biome_id == Biome::WOODED_BADLANDS.id
+                    {
+                        (red_sand_id, red_sand_id, red_sand_id, stone_id, 8u8, true)
+                    } else if biome_id == Biome::SNOWY_SLOPES.id
+                        || biome_id == Biome::FROZEN_PEAKS.id
+                        || biome_id == Biome::GROVE.id
+                        || biome_id == Biome::ICE_SPIKES.id
+                    {
+                        (snow_block_id, dirt_id, gravel_id, stone_id, 3u8, false)
+                    } else if biome_id == Biome::JAGGED_PEAKS.id
+                        || biome_id == Biome::STONY_PEAKS.id
+                        || biome_id == Biome::STONY_SHORE.id
+                    {
+                        (stone_id, stone_id, gravel_id, stone_id, 2u8, false)
+                    } else if biome_id == Biome::WINDSWEPT_GRAVELLY_HILLS.id {
+                        (gravel_id, stone_id, gravel_id, stone_id, 3u8, false)
+                    } else if biome_id == Biome::MUSHROOM_FIELDS.id {
+                        (mycelium_id, dirt_id, dirt_id, stone_id, 4u8, false)
+                    } else if biome_id == Biome::OLD_GROWTH_PINE_TAIGA.id
+                        || biome_id == Biome::OLD_GROWTH_SPRUCE_TAIGA.id
+                    {
+                        (podzol_id, dirt_id, gravel_id, stone_id, 4u8, false)
+                    } else if biome_id == Biome::WARM_OCEAN.id
+                        || biome_id == Biome::LUKEWARM_OCEAN.id
+                        || biome_id == Biome::DEEP_LUKEWARM_OCEAN.id
+                    {
+                        (sand_id, sandstone_id, sand_id, sandstone_id, 3u8, false)
+                    } else if biome_id == Biome::OCEAN.id
+                        || biome_id == Biome::DEEP_OCEAN.id
+                        || biome_id == Biome::COLD_OCEAN.id
+                        || biome_id == Biome::DEEP_COLD_OCEAN.id
+                        || biome_id == Biome::FROZEN_OCEAN.id
+                        || biome_id == Biome::DEEP_FROZEN_OCEAN.id
+                    {
+                        (gravel_id, stone_id, gravel_id, stone_id, 3u8, false)
+                    } else if biome_id == Biome::MANGROVE_SWAMP.id {
+                        (mud_id, mud_id, mud_id, stone_id, 4u8, false)
+                    } else if biome_id == Biome::RIVER.id || biome_id == Biome::FROZEN_RIVER.id {
+                        (grass_id, dirt_id, sand_id, stone_id, 3u8, false)
+                    } else {
+                        (grass_id, dirt_id, gravel_id, stone_id, 4u8, false)
+                    };
+
+                // High mountain snow cap & steep cliff rock exposure.
+                if !is_badlands {
+                    if is_steep && max_y >= 80 && top_id != sand_id {
+                        top_id = stone_id;
+                    } else if max_y >= 124 && top_id != sand_id {
+                        top_id = snow_block_id;
+                    }
+                }
+
+                // 1. Top surface painting (stops immediately once `surface_depth` solid blocks painted).
+                let mut submerged = false;
+                let mut stone_depth = 0u8;
+                for y in (min_y_i32..=max_y).rev() {
+                    let local_y = y - min_y_i32;
+                    let flat_idx = Self::local_pos_to_block_index(local_x, local_y, local_z);
+                    if flat_idx >= map_len {
+                        continue;
+                    }
+                    let state_id = self.flat_block_map[flat_idx];
+                    if state_id == BlockStateId::AIR {
+                        if stone_depth > 0 {
+                            break;
+                        }
+                        submerged = false;
+                        continue;
+                    }
+                    if state_id == water_id || state_id == lava_id {
+                        submerged = true;
+                        continue;
+                    }
+                    if state_id != stone_id {
+                        stone_depth += 1;
+                        if stone_depth >= surface_depth {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    stone_depth += 1;
+                    let replacement = if is_badlands {
+                        if stone_depth == 1 && y < 74 {
+                            red_sand_id
+                        } else {
+                            let band_idx = ((y + ((x ^ z) & 3)).rem_euclid(8)) as usize;
+                            TERRACOTTA_BANDS[band_idx].default_state.id
+                        }
+                    } else if stone_depth == 1 {
+                        if submerged { underwater_id } else { top_id }
+                    } else if stone_depth == surface_depth {
+                        deep_id
+                    } else {
+                        under_id
+                    };
+
+                    if replacement != stone_id {
+                        self.flat_block_map[flat_idx] = replacement;
+                    }
+                    if stone_depth >= surface_depth {
+                        break;
+                    }
+                }
+
+                // 2. Fast deepslate transition (y <= 7) and bedrock floor (min_y..min_y+5).
+                let deep_top = max_y.min(7);
+                if deep_top >= min_y_i32 {
+                    for y in (min_y_i32..=deep_top).rev() {
+                        let local_y = y - min_y_i32;
+                        let flat_idx = Self::local_pos_to_block_index(local_x, local_y, local_z);
+                        if flat_idx >= map_len {
+                            continue;
+                        }
+                        let state_id = self.flat_block_map[flat_idx];
+                        if y <= min_y_i32 + 4
+                            && (y == min_y_i32
+                                || (fast_pos_hash(x, y, z) % 5) < (min_y_i32 + 5 - y) as u32)
+                        {
+                            self.flat_block_map[flat_idx] = bedrock_id;
+                            continue;
+                        }
+                        if state_id == stone_id
+                            && (y <= 0 || (fast_pos_hash(x, y, z) & 7) < (8 - y) as u32)
+                        {
+                            self.flat_block_map[flat_idx] = deepslate_id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[expect(clippy::too_many_lines)]
     #[expect(
         clippy::panic,
@@ -1449,6 +1687,13 @@ impl ProtoChunk {
         let min_y = self.bottom_y();
 
         let settings = generator.settings;
+        // Phase 7 unchained: fast biome-LUT surface builder for Overworld (stone + sea_level 63),
+        // skipping per-voxel CompiledSurfaceRule trees, Xoroshiro gradients, and noise ore veins.
+        // Nether and End continue using CompiledSurfaceRule.
+        if settings.default_block.id == Block::STONE.default_state.id && settings.sea_level == 63 {
+            self.build_surface_fast_overworld(surface_biomes, start_x, start_z, min_y);
+            return;
+        }
         let random_config = &generator.random_config;
         let terrain_cache = &generator.terrain_cache;
 

@@ -588,60 +588,106 @@ impl MobEntity {
         }
     }
 
+    fn adaptive_ai_interval(&self, tick_count: i32) -> i32 {
+        let always_active = tick_count <= 2
+            || self.living_entity.hurt_cooldown.load(Relaxed) > 0
+            || self.living_entity.entity.fire_ticks.load(Relaxed) > 0
+            || !self.living_entity.entity.on_ground.load(Relaxed)
+            || self.living_entity.entity.has_vehicle()
+            || self.living_entity.entity.has_passengers();
+        if always_active {
+            return 1;
+        }
+        let world = self.living_entity.entity.world.load();
+        let players = world.players.load();
+        if players.is_empty() {
+            return 6;
+        }
+        let pos = self.living_entity.entity.pos.load();
+        let mut min_dist_sq = f64::MAX;
+        for player in players.iter() {
+            let d = player.position().squared_distance_to_vec(&pos);
+            if d < min_dist_sq {
+                min_dist_sq = d;
+            }
+        }
+        if min_dist_sq <= 24.0 * 24.0 {
+            1
+        } else if min_dist_sq <= 48.0 * 48.0 {
+            2
+        } else if min_dist_sq <= 72.0 * 72.0 {
+            4
+        } else {
+            6
+        }
+    }
+
     /// Vanilla `Mob.serverAiStep`: sensing, goals, navigation and controls.
+    ///
+    /// Phase 7 unchained: adaptive distance-based AI throttling (DAB) keeps nearby, hurt,
+    /// burning, airborne, or mounted mobs at full 20 Hz responsiveness while progressively
+    /// reducing AI cadence for distant or unobserved mobs so large worlds scale effortlessly.
     pub fn server_ai_step(&self, mob: &dyn Mob, caller: &dyn EntityBase) {
         pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobServerAiStep);
         self.living_entity.no_action_time.fetch_add(1, Relaxed);
         let tick_count = self.living_entity.entity.tick_count.load(Relaxed);
         let entity_id = self.living_entity.entity.entity_id;
 
-        self.process_navigation_updates();
-
-        self.sensing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .tick();
-
-        {
-            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobGoalSelectorTick);
-            if (tick_count + entity_id) % 2 != 0 && tick_count > 1 {
-                GoalSelector::tick_goals(&self.target_selector, mob, false);
-                GoalSelector::tick_goals(&self.goals_selector, mob, false);
-            } else {
-                GoalSelector::tick(&self.target_selector, mob);
-                GoalSelector::tick(&self.goals_selector, mob);
-            }
+        let ai_interval = self.adaptive_ai_interval(tick_count);
+        let run_full_ai = ai_interval == 1 || (tick_count + entity_id).rem_euclid(ai_interval) == 0;
+        if !run_full_ai && ai_interval >= 4 {
+            return;
         }
 
-        let navigation_target = {
-            pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobNavigatorTick);
-            let mut navigator = self
-                .navigator
+        if run_full_ai {
+            self.process_navigation_updates();
+
+            self.sensing
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.apply_navigation_updates(&mut navigator);
-            if mob.ticks_navigation() {
-                navigator.tick(&self.living_entity)
-            } else {
-                None
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tick();
+
+            {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobGoalSelectorTick);
+                if (tick_count + entity_id) % 2 != 0 && tick_count > 1 {
+                    GoalSelector::tick_goals(&self.target_selector, mob, false);
+                    GoalSelector::tick_goals(&self.goals_selector, mob, false);
+                } else {
+                    GoalSelector::tick(&self.target_selector, mob);
+                    GoalSelector::tick(&self.goals_selector, mob);
+                }
             }
-        };
 
-        // Vanilla PathNavigation.tick hands its waypoint to `mob.getMoveControl()`.
-        if let Some(target) = navigation_target {
-            self.steered().move_control().set_wanted_position(
-                target.position.x,
-                target.position.y,
-                target.position.z,
-                target.speed_modifier,
-            );
-        }
+            let navigation_target = {
+                pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobNavigatorTick);
+                let mut navigator = self
+                    .navigator
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.apply_navigation_updates(&mut navigator);
+                if mob.ticks_navigation() {
+                    navigator.tick(&self.living_entity)
+                } else {
+                    None
+                }
+            };
 
-        // Vanilla `Animal.customServerAiStep`: love mode only lasts while adult and off cooldown.
-        if mob.as_animal().is_some() && mob.as_ageable().is_some_and(|a| a.get_age() != 0) {
-            self.reset_love_ticks();
+            // Vanilla PathNavigation.tick hands its waypoint to `mob.getMoveControl()`.
+            if let Some(target) = navigation_target {
+                self.steered().move_control().set_wanted_position(
+                    target.position.x,
+                    target.position.y,
+                    target.position.z,
+                    target.speed_modifier,
+                );
+            }
+
+            // Vanilla `Animal.customServerAiStep`: love mode only lasts while adult and off cooldown.
+            if mob.as_animal().is_some() && mob.as_ageable().is_some_and(|a| a.get_age() != 0) {
+                self.reset_love_ticks();
+            }
+            mob.custom_server_ai_step(caller);
         }
-        mob.custom_server_ai_step(caller);
 
         {
             pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::MobControlsTick);

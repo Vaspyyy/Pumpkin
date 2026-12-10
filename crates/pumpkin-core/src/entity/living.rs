@@ -2190,6 +2190,13 @@ impl LivingEntity {
         if dyn_self.get_mob().is_some_and(|mob| !mob.pushes_entities()) {
             return;
         }
+        let self_is_player = dyn_self.get_player().is_some();
+        // Phase 7 unchained: throttle mob-vs-mob push checks to every 2nd tick (players stay 20 Hz).
+        if !self_is_player
+            && (self.entity.tick_count.load(Relaxed) + self.entity.entity_id) & 1 != 0
+        {
+            return;
+        }
 
         let mut pushable = PushScratchGuard(
             PUSH_SCRATCH
@@ -2209,7 +2216,6 @@ impl LivingEntity {
         }
 
         let world_has_teams = world.scoreboard_has_teams.load(Relaxed);
-        let self_is_player = dyn_self.get_player().is_some();
         let mut own_team: Option<Option<crate::world::scoreboard::Team>> = None;
 
         pushable.0.retain(|entity| {
@@ -2243,14 +2249,34 @@ impl LivingEntity {
             }
         }
 
+        // Phase 7 unchained: cap neighbor pushes in dense mob crowds to break O(N^2) blowup
+        // while rotating start offset so every neighbor gets pushed smoothly over time.
+        let max_push_neighbors = 8usize;
+        let len = pushable.0.len();
         let mob = dyn_self.get_mob();
-        for entity in pushable.0.drain(..) {
-            if let Some(mob) = mob {
-                mob.do_push(&entity);
+        if len <= max_push_neighbors {
+            for entity in pushable.0.drain(..) {
+                if let Some(mob) = mob {
+                    mob.do_push(&entity);
+                }
+                if mob.is_none_or(|mob| mob.can_push_entity(entity.as_ref())) {
+                    entity.push(dyn_self);
+                }
             }
-            if mob.is_none_or(|mob| mob.can_push_entity(entity.as_ref())) {
-                entity.push(dyn_self);
+        } else {
+            let start = (self.entity.entity_id.unsigned_abs() as usize
+                + self.entity.tick_count.load(Relaxed).unsigned_abs() as usize)
+                % len;
+            for i in 0..max_push_neighbors {
+                let entity = &pushable.0[(start + i) % len];
+                if let Some(mob) = mob {
+                    mob.do_push(entity);
+                }
+                if mob.is_none_or(|mob| mob.can_push_entity(entity.as_ref())) {
+                    entity.push(dyn_self);
+                }
             }
+            pushable.0.clear();
         }
     }
 

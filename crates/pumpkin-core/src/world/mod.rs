@@ -2000,37 +2000,55 @@ impl World {
         let active_chunk_count = active_chunks.len();
         let level_for_entities = self.level.clone();
 
+        let world_age = self.get_world_age();
+        let player_positions: Vec<Vector3<f64>> = players.iter().map(|p| p.position()).collect();
+
         let t_entities = std::time::Instant::now();
         let t_plan = std::time::Instant::now();
+        let should_tick_chunk = |entity: &Arc<dyn EntityBase>| -> Option<Vector2<i32>> {
+            let base = entity.get_entity();
+            let entity_chunk = base.chunk_pos.load();
+            if !active_chunks.contains(&entity_chunk) {
+                return None;
+            }
+            if !level_for_entities.is_chunk_loaded(&entity_chunk) {
+                return None;
+            }
+            // Phase 7 adaptive simulation fidelity: distant grounded, unhurt mobs (>56 blocks
+            // from every player) tick physics at 10 Hz instead of 20 Hz so large multi-player
+            // worlds scale without linear MSPT growth.
+            if !player_positions.is_empty()
+                && entity.get_mob().is_some()
+                && ((world_age as i32).wrapping_add(base.entity_id) & 1) != 0
+                && base.on_ground.load(Relaxed)
+                && base.fire_ticks.load(Relaxed) <= 0
+                && !base.has_vehicle()
+                && !base.has_passengers()
+                && entity
+                    .get_living_entity()
+                    .is_none_or(|l| l.hurt_cooldown.load(Relaxed) <= 0)
+            {
+                let pos = base.pos.load();
+                if player_positions
+                    .iter()
+                    .all(|p| p.squared_distance_to_vec(&pos) > 56.0 * 56.0)
+                {
+                    return None;
+                }
+            }
+            Some(entity_chunk)
+        };
         let tickable: Vec<_> = {
             pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::WorldEntitiesFilter);
             if entities_to_tick.len() >= 256 {
                 entities_to_tick
                     .par_iter()
-                    .filter_map(|entity| {
-                        let entity_chunk = entity.get_entity().chunk_pos.load();
-                        if !active_chunks.contains(&entity_chunk) {
-                            return None;
-                        }
-                        if !level_for_entities.is_chunk_loaded(&entity_chunk) {
-                            return None;
-                        }
-                        Some((entity, entity_chunk))
-                    })
+                    .filter_map(|entity| should_tick_chunk(entity).map(|c| (entity, c)))
                     .collect()
             } else {
                 entities_to_tick
                     .iter()
-                    .filter_map(|entity| {
-                        let entity_chunk = entity.get_entity().chunk_pos.load();
-                        if !active_chunks.contains(&entity_chunk) {
-                            return None;
-                        }
-                        if !level_for_entities.is_chunk_loaded(&entity_chunk) {
-                            return None;
-                        }
-                        Some((entity, entity_chunk))
-                    })
+                    .filter_map(|entity| should_tick_chunk(entity).map(|c| (entity, c)))
                     .collect()
             }
         };
@@ -2121,7 +2139,40 @@ impl World {
                         continue;
                     }
                     let wave_entities: usize = wave.iter().map(Vec::len).sum();
-                    if wave.len() == 1 || wave_entities < 32 {
+                    // Phase 7 unchained: when a single region holds a dense mob crowd (>= 64
+                    // non-exploding entities, e.g. a mega mob farm), parallelize across chunks
+                    // of 32 entities on Rayon instead of serializing the entire crowd on 1 core.
+                    let single_crowd_parallel = wave.len() == 1
+                        && wave_entities >= 64
+                        && !wave[0].iter().any(|&index| {
+                            tickable[index]
+                                .0
+                                .cast_any()
+                                .downcast_ref::<crate::entity::tnt::TNTEntity>()
+                                .is_some_and(crate::entity::tnt::TNTEntity::is_about_to_explode)
+                        });
+                    if single_crowd_parallel {
+                        let wave_deferred: Vec<usize> = wave[0]
+                            .par_chunks(32)
+                            .flat_map_iter(|slice| {
+                                let mut deferred = Vec::new();
+                                for &index in slice {
+                                    if tickable[index].0.get_entity().is_removed() {
+                                        continue;
+                                    }
+                                    if should_discard(index) {
+                                        deferred.push(index);
+                                    } else {
+                                        set_turn_order(index);
+                                        tick_entity(tickable[index].0.as_ref(), server);
+                                    }
+                                }
+                                order::set_entity_order(None);
+                                deferred
+                            })
+                            .collect();
+                        deferred_all.extend(wave_deferred);
+                    } else if wave.len() == 1 || wave_entities < 32 {
                         for region in wave {
                             for &index in region {
                                 if tickable[index].0.get_entity().is_removed() {
@@ -2863,21 +2914,42 @@ impl World {
         let spawn_enemies = !peaceful && spawn_monsters && spawn_mobs;
         let spawn_list = spawn_list_for_tick(self, &spawn_state, spawn_mobs, spawn_enemies);
 
-        // 5. Chunk Weather (thunder, ice, snow, cauldron precipitation)
-        {
+        let world_age = self.get_world_age();
+
+        // 5. Chunk Weather (thunder, ice, snow, cauldron precipitation).
+        // Phase 7 adaptive: in clear weather, run ice-freeze sampling every 4th tick instead
+        // of scanning thousands of active chunks every tick.
+        if self.is_raining() || self.is_thundering() || world_age % 4 == 0 {
             pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickWeather);
             for &chunk_pos in active_chunks.iter() {
                 self.tick_chunk_weather(chunk_pos, random_tick_speed);
             }
         }
 
-        // 6. Sequential Chunk Spawners (vanilla `tickSpawningChunks`)
-        if !spawn_list.is_empty() {
+        // 6. Adaptive Chunk Spawners: run natural mob spawning at 10 Hz and cap each pass to
+        // a rotating window of 512 active chunks so massive multi-player worlds keep flat MSPT.
+        if !spawn_list.is_empty() && world_age % 2 == 0 {
             pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickSpawning);
-            let mut spawning_chunks = Vec::new();
-            for pos in active_chunks.iter() {
-                if let Some(chunk) = self.level.read_chunk_sync(pos, std::clone::Clone::clone) {
-                    spawning_chunks.push((*pos, chunk));
+            let max_spawn_chunks = 512usize;
+            let total_active = active_chunks.len();
+            let mut spawning_chunks = Vec::with_capacity(total_active.min(max_spawn_chunks));
+            if total_active <= max_spawn_chunks {
+                for pos in active_chunks.iter() {
+                    if let Some(chunk) = self.level.read_chunk_sync(pos, std::clone::Clone::clone) {
+                        spawning_chunks.push((*pos, chunk));
+                    }
+                }
+            } else {
+                let skip = ((world_age as usize / 2).wrapping_mul(max_spawn_chunks)) % total_active;
+                for pos in active_chunks
+                    .iter()
+                    .cycle()
+                    .skip(skip)
+                    .take(max_spawn_chunks)
+                {
+                    if let Some(chunk) = self.level.read_chunk_sync(pos, std::clone::Clone::clone) {
+                        spawning_chunks.push((*pos, chunk));
+                    }
                 }
             }
 
@@ -2896,9 +2968,9 @@ impl World {
             self.wandering_trader_spawner.tick(self);
         }
 
-        // Batch these cheap lookups and atomic increments to avoid waking Rayon
-        // workers for tiny tasks every tick, while retaining parallelism for large sets.
-        {
+        // Phase 7 adaptive: credit +20 inhabited_time once per second (every 20 ticks) instead
+        // of cloning active_chunks and probing DashMap for every chunk every tick.
+        if world_age % 20 == 0 {
             pumpkin_profiler::profile_scope!(pumpkin_profiler::SpanId::ChunkTickInhabitedTime);
             let loaded_chunks = self.level.loaded_chunks.clone();
             let active_chunks_vec: Vec<_> = active_chunks.iter().copied().collect();
@@ -2907,7 +2979,7 @@ impl World {
                 .with_min_len(INHABITED_TIME_BATCH_SIZE)
                 .for_each(|pos| {
                     if let Some(chunk) = loaded_chunks.get(pos) {
-                        chunk.inhabited_time.fetch_add(1, Relaxed);
+                        chunk.inhabited_time.fetch_add(20, Relaxed);
                     }
                 });
         }

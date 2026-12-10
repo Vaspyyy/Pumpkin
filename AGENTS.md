@@ -2,8 +2,8 @@
 
 ## Personal Fork Rules (Read First)
 
-This repository is a **personal high-performance fork of Pumpkin**, NOT targeting upstream pull requests. Upstream scope restrictions do not apply when a cleaner or faster architecture exists, **except**:
-1. **100% vanilla gameplay and worldgen parity is required** (verify with `pumpkin-world` parity tests and built-in GameTests).
+This repository is a **personal high-performance fork of Pumpkin** ("PunyPumpkin"), NOT targeting upstream pull requests. Upstream scope restrictions do not apply when a cleaner or faster architecture exists, **except**:
+1. **Fun, bug-free Minecraft gameplay & 100% Java 26.3 wire compatibility** (verified with built-in GameTests and live Vulkan `horizon-client` E2E tests). As of Phase 7, strict 1-to-1 Java seed-exact worldgen/aquifer/surface-rule and same-tick internal parity taxes are intentionally dropped in favor of throughput, smoother terrain/dry interconnected caves, adaptive simulation fidelity, and batched explosions.
 2. **Never open pull requests** against upstream (or any repo) autonomously.
 3. **Commit freely without asking** once a milestone/phase is verified, unless user input or manual in-game testing is needed first.
 
