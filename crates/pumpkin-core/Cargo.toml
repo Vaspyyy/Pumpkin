@@ -22,6 +22,9 @@ pumpkin-command.workspace = true
 pumpkin-inventory.workspace = true
 pumpkin-world.workspace = true
 guildmark-world.workspace = true
+guildmark-protocol.workspace = true
+guildmark-assets.workspace = true
+guildmark-server.workspace = true
 pumpkin-profiler.workspace = true
 pumpkin-data = { workspace = true, features = ["default"] }
 pumpkin-protocol = { workspace = true, features = ["default"] }

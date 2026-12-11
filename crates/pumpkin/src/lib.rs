@@ -80,6 +80,9 @@ pub struct DedicatedServerOptions {
     /// Sidecar mode: write machine-readable ready JSON once TCP is bound.
     #[arg(long = "ready-file")]
     pub ready_file: Option<PathBuf>,
+    /// Optional Guildmark zero-conversion assets/data corpus root (`src/main/resources`).
+    #[arg(long = "guildmark-assets")]
+    pub guildmark_assets: Option<PathBuf>,
 }
 
 fn parse_dedicated_args(
@@ -100,7 +103,8 @@ fn parse_dedicated_args(
             | "--seed"
             | "--gamemode"
             | "--parent-pid"
-            | "--ready-file" => {
+            | "--ready-file"
+            | "--guildmark-assets" => {
                 known.push(arg);
                 if !inline_value {
                     known.extend(args.next_if(|value| !value.starts_with('-')));

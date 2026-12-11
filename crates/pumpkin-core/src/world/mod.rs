@@ -373,6 +373,10 @@ pub struct World {
     pub(crate) encoded_chunk_cache: DashMap<Vector2<i32>, crate::net::chunk_sender::EncodedChunk>,
     /// Entity tracker responsible for tracking entity visibility and sending delta/status packets to watchers.
     pub entity_tracker: entity_tracker::EntityTracker,
+    /// Authoritative Guildmark Fusion RPG runtime & crash-safe SQLite Chronicle persistence (Overworld).
+    pub guildmark_server: Option<Arc<guildmark_server::GuildmarkServer>>,
+    /// Zero-conversion indexed Guildmark `data/guildmark/` & `assets/guildmark/` corpus handle.
+    pub guildmark_assets: Option<Arc<guildmark_assets::GuildmarkAssets>>,
 }
 
 #[derive(Clone, Copy)]
@@ -397,6 +401,75 @@ impl World {
         | PlayerInfoFlags::UPDATE_LATENCY.bits()
         | PlayerInfoFlags::UPDATE_LIST_PRIORITY.bits()
         | PlayerInfoFlags::UPDATE_HAT.bits();
+
+    /// Invokes `f` with the Overworld's shared canonical [`guildmark_world::GuildmarkWorld`], if active.
+    pub fn with_guildmark_world<R>(
+        &self,
+        f: impl FnOnce(&guildmark_world::GuildmarkWorld) -> R,
+    ) -> Option<R> {
+        let world_gen = self.level.world_gen();
+        if let WorldGenerator::Noise(ref noise_gen) = *world_gen {
+            return noise_gen.continental.as_ref().map(|c| f(c.world()));
+        }
+        None
+    }
+
+    fn init_guildmark_runtime(
+        level: &Level,
+        dimension: &Dimension,
+    ) -> (
+        Option<Arc<guildmark_server::GuildmarkServer>>,
+        Option<Arc<guildmark_assets::GuildmarkAssets>>,
+    ) {
+        if *dimension != Dimension::OVERWORLD {
+            return (None, None);
+        }
+        let snap = level.guildmark_snapshot;
+        let srv = match guildmark_server::GuildmarkServer::open(
+            &level.level_folder.root_folder,
+            snap.seed,
+            snap.worldgen_version,
+            snap.world_era,
+            snap.built_wonders_mask,
+        ) {
+            Ok(srv) => {
+                let sync = srv.registry_sync_payload();
+                info!(
+                    "Guildmark Chronicle DB ready (schema=v{}, registry_entries={}, hash=0x{:016x}, recovered_mutations={})",
+                    sync.schema_version,
+                    sync.entries.len(),
+                    sync.registry_hash,
+                    srv.recovered_mutations(),
+                );
+                Some(Arc::new(srv))
+            }
+            Err(err) => {
+                error!("Failed to open Guildmark Chronicle DB: {err}");
+                None
+            }
+        };
+        let assets = guildmark_assets::GuildmarkAssets::discover_root(None).and_then(|root| {
+            let cache_dir = level.level_folder.root_folder.join("guildmark");
+            match guildmark_assets::GuildmarkAssets::open(&root, Some(&cache_dir)) {
+                Ok(a) => {
+                    let s = a.stats();
+                    info!(
+                        "Guildmark zero-conversion corpus indexed ({} data files, {} blockstates, {} items, fp=0x{:016x})",
+                        s.data_files,
+                        s.blockstates,
+                        s.item_defs,
+                        a.fingerprint().digest,
+                    );
+                    Some(Arc::new(a))
+                }
+                Err(err) => {
+                    warn!("Failed to open Guildmark corpus at {}: {err}", root.display());
+                    None
+                }
+            }
+        });
+        (srv, assets)
+    }
 
     #[must_use]
     pub fn is_flat(&self) -> bool {
@@ -519,6 +592,8 @@ impl World {
 
         let scoreboard = Scoreboard::default();
         let scoreboard_has_teams = scoreboard.has_teams_flag();
+        let (guildmark_server, guildmark_assets) =
+            Self::init_guildmark_runtime(&level, &dimension);
 
         Self {
             uuid: Uuid::new_v4(),
@@ -574,6 +649,8 @@ impl World {
             custom_block_entity_data: DashMap::new(),
             encoded_chunk_cache: DashMap::new(),
             entity_tracker: entity_tracker::EntityTracker::new(),
+            guildmark_server,
+            guildmark_assets,
         }
     }
 
@@ -859,6 +936,13 @@ impl World {
             .save_all();
         if let Err(e) = save_result {
             error!("Failed to save POI: {e}");
+        }
+
+        if let Some(ref gm_srv) = self.guildmark_server {
+            match gm_srv.shutdown() {
+                Ok(epoch) => info!("Guildmark Chronicle barrier checkpoint complete (epoch={epoch})"),
+                Err(err) => error!("Guildmark Chronicle barrier checkpoint failed: {err}"),
+            }
         }
 
         self.level.shutdown().await;
@@ -1986,6 +2070,29 @@ impl World {
             // level tick
             for player in players.iter() {
                 touch_entities(self, player);
+            }
+            // Authoritative Guildmark region transition detection (debounced >=8 blocks / 900ms).
+            if let Some(gm_srv) = self.guildmark_server.as_ref() {
+                self.with_guildmark_world(|gm_world| {
+                    for player in players.iter() {
+                        let pos = player.position();
+                        let uuid_str = player.gameprofile.id.to_string();
+                        if let Some(atmo) =
+                            gm_srv.on_player_move(&uuid_str, [pos.x, pos.y, pos.z], gm_world)
+                        {
+                            let bytes = atmo.encode();
+                            player.try_send_client_packet(
+                                &pumpkin_protocol::java::client::play::CCustomPayload::new(
+                                    guildmark_protocol::CHANNEL_AUDIO_ATMO,
+                                    &bytes,
+                                ),
+                            );
+                            if let ClientPlatform::Java(ref java_client) = *player.client {
+                                java_client.flush_channel();
+                            }
+                        }
+                    }
+                });
             }
         }
         let player_elapsed = t_players.elapsed();
@@ -4646,6 +4753,29 @@ impl World {
                     &payload,
                 ))
                 .await;
+
+            // Guildmark Phase C early handshake: `hello` + `registry_sync` right after `CLogin`.
+            if let Some(gm_srv) = self.guildmark_server.as_ref() {
+                let assets_fp = self
+                    .guildmark_assets
+                    .as_ref()
+                    .map_or(0, |a| a.fingerprint().digest);
+                let hello_bytes = gm_srv.build_hello("8a848862b5e8", assets_fp).encode();
+                client
+                    .send_packet(&pumpkin_protocol::java::client::play::CCustomPayload::new(
+                        guildmark_protocol::CHANNEL_HELLO,
+                        &hello_bytes,
+                    ))
+                    .await;
+
+                let reg_bytes = gm_srv.registry_sync_payload().encode();
+                client
+                    .send_packet(&pumpkin_protocol::java::client::play::CCustomPayload::new(
+                        guildmark_protocol::CHANNEL_REGISTRY_SYNC,
+                        &reg_bytes,
+                    ))
+                    .await;
+            }
         }
 
         // tab list before `level.addNewPlayer`.
@@ -4867,6 +4997,47 @@ impl World {
 
         debug!("Sending player teleport to {}", player.gameprofile.name);
         player.request_teleport(position, yaw, pitch);
+
+        // Send Guildmark Phase C `bootstrap` + initial `audio_atmo` at the real Overworld spawn position!
+        if self.dimension == Dimension::OVERWORLD
+            && !self.is_flat()
+            && let Some(gm_srv) = self.guildmark_server.as_ref()
+        {
+            let uuid_str = player.gameprofile.id.to_string();
+            let join_res = self.with_guildmark_world(|gm_world| {
+                gm_srv.on_player_join(
+                    &uuid_str,
+                    &player.gameprofile.name,
+                    [position.x, position.y, position.z],
+                    gm_world,
+                )
+            });
+            match join_res {
+                Some(Ok((bootstrap, atmo))) => {
+                    let boot_bytes = bootstrap.encode();
+                    client
+                        .send_packet(&pumpkin_protocol::java::client::play::CCustomPayload::new(
+                            guildmark_protocol::CHANNEL_BOOTSTRAP,
+                            &boot_bytes,
+                        ))
+                        .await;
+                    let atmo_bytes = atmo.encode();
+                    client
+                        .send_packet(&pumpkin_protocol::java::client::play::CCustomPayload::new(
+                            guildmark_protocol::CHANNEL_AUDIO_ATMO,
+                            &atmo_bytes,
+                        ))
+                        .await;
+                }
+                Some(Err(err)) => {
+                    error!(
+                        "Guildmark on_player_join failed for {}: {err}",
+                        player.gameprofile.name
+                    );
+                }
+                None => {}
+            }
+        }
 
         // Vanilla pairs after the teleport; range, watched section and chunk readiness need the spawn position.
         self.pair_new_player_with_tracked_entities(player);
@@ -6251,6 +6422,9 @@ impl World {
             self.entity_tracker
                 .remove_entity(player.as_ref() as &dyn EntityBase, self);
             let uuid = player.gameprofile.id;
+            if let Some(ref gm_srv) = self.guildmark_server {
+                gm_srv.on_player_leave(&uuid.to_string());
+            }
             let entity_id = player.entity_id();
 
             let bedrock_remove_player = CPlayerList {

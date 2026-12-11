@@ -1445,20 +1445,57 @@ impl JavaClient {
                 );
                 server.plugin_manager.fire_blocking(server, event);
 
-                if channel_str == "guildmark:session" {
+                if channel_str == guildmark_protocol::CHANNEL_SESSION {
                     // Guildmark Fusion session control & TTI interactivity probe:
-                    //   [1u8, nonce: u64 LE] -> echo [2u8, nonce: u64 LE] immediately for real RTT TTI
-                    if payload.data.len() >= 9 && payload.data[0] == 1 {
-                        let mut ack = [0u8; 9];
-                        ack[0] = 2;
-                        ack[1..9].copy_from_slice(&payload.data[1..9]);
-                        self.try_send_packet(
-                            &pumpkin_protocol::java::client::play::CCustomPayload::new(
-                                "guildmark:session",
-                                &ack,
-                            ),
+                    //   TtiPing(nonce) -> immediate TtiPong(nonce) for real RTT TTI
+                    //   SetPaused(bool) -> toggle Solo pause when only 1 player is connected
+                    if let Ok(msg) = guildmark_protocol::SessionMessage::decode(payload.data) {
+                        match msg {
+                            guildmark_protocol::SessionMessage::TtiPing(nonce) => {
+                                let ack = guildmark_protocol::SessionMessage::TtiPong(nonce).encode();
+                                self.try_send_packet(
+                                    &pumpkin_protocol::java::client::play::CCustomPayload::new(
+                                        guildmark_protocol::CHANNEL_SESSION,
+                                        &ack,
+                                    ),
+                                );
+                                self.flush_channel();
+                            }
+                            guildmark_protocol::SessionMessage::SetPaused(paused) => {
+                                let world = player.world();
+                                let player_count = world.players.load().len().min(u16::MAX as usize) as u16;
+                                let solo = player_count <= 1;
+                                let applied_paused = solo && paused;
+                                if let Some(ref gm_srv) = world.guildmark_server {
+                                    gm_srv.set_solo_paused(applied_paused);
+                                }
+                                let state_bytes = guildmark_protocol::SessionMessage::SessionState {
+                                    paused: applied_paused,
+                                    solo,
+                                    player_count,
+                                }
+                                .encode();
+                                self.try_send_packet(
+                                    &pumpkin_protocol::java::client::play::CCustomPayload::new(
+                                        guildmark_protocol::CHANNEL_SESSION,
+                                        &state_bytes,
+                                    ),
+                                );
+                                self.flush_channel();
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if channel_str == guildmark_protocol::CHANNEL_HELLO {
+                    if let Ok(client_hello) = guildmark_protocol::HelloPayload::decode(payload.data)
+                        && client_hello.protocol_version != guildmark_protocol::PROTOCOL_VERSION
+                    {
+                        tracing::warn!(
+                            "Guildmark protocol mismatch from {}: client v{} != server v{}",
+                            player.gameprofile.name,
+                            client_hello.protocol_version,
+                            guildmark_protocol::PROTOCOL_VERSION,
                         );
-                        self.flush_channel();
                     }
                 } else if channel_str == "minecraft:register" {
                     if let Ok(channels_data) = std::str::from_utf8(payload.data) {

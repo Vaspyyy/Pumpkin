@@ -81,6 +81,13 @@ pub async fn run(options: DedicatedServerOptions) {
 
     pumpkin_core::init_logger(&config.advanced);
 
+    if let Some(ref assets_dir) = options.guildmark_assets {
+        info!(
+            "Guildmark assets corpus configured at {}",
+            assets_dir.display()
+        );
+    }
+
     if let Some(target_arg) = options.convert_world {
         let anvil_default = match &config.advanced.world.chunk {
             pumpkin_config::chunk::ChunkConfig::Anvil(cfg) => cfg.clone(),
