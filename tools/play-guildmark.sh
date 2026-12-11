@@ -2,11 +2,13 @@
 # One-command build + sidecar PunyPumpkin + PunyHorizon instant-play script for Guildmark Fusion.
 #
 # Usage:
-#   ./tools/play-guildmark.sh                 # incremental rebuild + boot straight into world
-#   ./tools/play-guildmark.sh --fresh         # wipe dev world & LOD cache first (fresh terrain!)
-#   ./tools/play-guildmark.sh --skip-build    # instant ~1-2s relaunch without recompiling
-#   ./tools/play-guildmark.sh --seed 12345678 # set world seed (implies --fresh if seed changed)
+#   ./tools/play-guildmark.sh                 # incremental rebuild + play EXISTING world on same seed
+#   ./tools/play-guildmark.sh --remake        # rebuild + regenerate world chunks & LOD cache on SAME seed
+#   ./tools/play-guildmark.sh --skip-build    # instant ~1-2s launch without recompiling
+#   ./tools/play-guildmark.sh --seed 12345678 # switch to a specific seed (remakes world cleanly)
+#   ./tools/play-guildmark.sh --wonders 1     # preview Era V World-Wonder #0 on the horizon
 #   ./tools/play-guildmark.sh --survival      # start in Survival instead of Creative flight
+#   ./tools/play-guildmark.sh --setup-only    # prepare dev folders/configs without launching the window
 #   ./tools/play-guildmark.sh --install       # also update ~/.local/share/horizon-launcher binary
 #   ./tools/play-guildmark.sh --render-distance 32
 
@@ -20,6 +22,7 @@ LAUNCHER_BIN_DEFAULT="$HOME/.local/share/horizon-launcher/versions/punypumpkin-l
 RESOURCES_DIR="${HORIZON_RESOURCES:-$LAUNCHER_RES_DEFAULT}"
 
 PORT="${GUILDMARK_PORT:-25577}"
+SEED_EXPLICIT=0
 SEED="${GUILDMARK_SEED:-12345678}"
 GAMEMODE="Creative"
 RENDER_DISTANCE="24"
@@ -27,15 +30,17 @@ VIEW_DISTANCE="24"
 WONDERS_MASK="${GUILDMARK_WONDERS_MASK:-0}"
 FRESH=0
 SKIP_BUILD=0
+SETUP_ONLY=0
 INSTALL_LAUNCHER=0
 PLAYER_NAME="${GUILDMARK_PLAYER:-Vaspy}"
 EXTRA_CLIENT_ARGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --fresh) FRESH=1; shift ;;
+    --fresh|--remake) FRESH=1; shift ;;
     --skip-build|-n) SKIP_BUILD=1; shift ;;
-    --seed) SEED="$2"; shift 2 ;;
+    --setup-only) SETUP_ONLY=1; shift ;;
+    --seed) SEED="$2"; SEED_EXPLICIT=1; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --survival) GAMEMODE="Survival"; shift ;;
     --creative) GAMEMODE="Creative"; shift ;;
@@ -45,7 +50,7 @@ while [[ $# -gt 0 ]]; do
     --dir) DEV_ROOT="$2"; shift 2 ;;
     --install|--install-launcher) INSTALL_LAUNCHER=1; shift ;;
     -h|--help)
-      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) EXTRA_CLIENT_ARGS+=("$1"); shift ;;
@@ -102,10 +107,15 @@ HOME_DIR="$DEV_ROOT/home"
 mkdir -p "$SERVER_DIR" "$GAME_DIR" "$HOME_DIR"
 
 # Copy user's graphics/keybind prefs once on first run for instant comfort,
-# and ensure 256-chunk far-LOD distance is enabled so Capital/Wonder silhouettes render!
+# link shaderpacks/resourcepacks, and ensure 256-chunk far-LOD distance is enabled!
 for cfg in options.txt horizon-graphics.txt horizon-extras.txt; do
   if [[ ! -f "$GAME_DIR/$cfg" && -f "$HOME/.local/share/horizon/$cfg" ]]; then
     cp "$HOME/.local/share/horizon/$cfg" "$GAME_DIR/$cfg"
+  fi
+done
+for pack_dir in shaderpacks resourcepacks; do
+  if [[ ! -e "$GAME_DIR/$pack_dir" && -d "$HOME/.local/share/horizon/$pack_dir" ]]; then
+    ln -s "$HOME/.local/share/horizon/$pack_dir" "$GAME_DIR/$pack_dir"
   fi
 done
 if [[ -f "$GAME_DIR/horizon-graphics.txt" ]]; then
@@ -115,6 +125,9 @@ else
 fi
 
 SEED_MARKER="$SERVER_DIR/.last_seed"
+if [[ "$SEED_EXPLICIT" -eq 0 && -z "${GUILDMARK_SEED:-}" && -f "$SEED_MARKER" ]]; then
+  SEED="$(cat "$SEED_MARKER")"
+fi
 if [[ -f "$SEED_MARKER" && "$(cat "$SEED_MARKER")" != "$SEED" ]]; then
   echo "==> Seed changed ($(cat "$SEED_MARKER") -> $SEED): resetting dev world & LOD cache"
   FRESH=1
@@ -185,6 +198,13 @@ level = 1
 [networking.bedrock]
 enabled = false
 EOF
+
+if [[ "$SETUP_ONLY" -eq 1 ]]; then
+  echo "==> Setup complete! Dev Chronicle ready at $DEV_ROOT (seed=$SEED, port=$PORT, lodDistance=256)."
+  echo "    PunyPumpkin: $PUMPKIN_BIN"
+  echo "    PunyHorizon: $HORIZON_BIN"
+  exit 0
+fi
 
 # 3. Launch supervised sidecar PunyPumpkin and auto-stop on exit
 SERVER_LOG="$SERVER_DIR/sidecar.log"
