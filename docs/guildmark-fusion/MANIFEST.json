@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "doc_version": "1.0.0",
+  "canonical_repo": "Vaspyyy/Pumpkin",
+  "updated_utc": "2026-12-11T18:35:48Z",
+  "bundle_sha256": "9fc5f7e7666a298aee7fe1cfcd6dc05e2f233b220c2b0a35bbe6d8ba3484de9b",
+  "files": {
+    "00-VISION-AND-BOUNDARIES.md": {
+      "sha256": "2d67b6f934712b3baf632f952ce07aa93ca89b36179898ca38bc245f3197dcae",
+      "bytes": 7024,
+      "lines": 70
+    },
+    "01-SYSTEM-ARCHITECTURE.md": {
+      "sha256": "e33c0a983f522788c40075c02fc37c02d04e79828ba4f4b57c744626edf81e04",
+      "bytes": 19525,
+      "lines": 200
+    },
+    "02-TERRAIN-AND-LOD-REWRITE.md": {
+      "sha256": "7a2128779383836a74d76f4dc489d05bcc8a2b5e102933a991f410bb5b017ff6",
+      "bytes": 13898,
+      "lines": 129
+    },
+    "03-GUILDMARK-LAUNCHER-AND-INSTANT-BOOT.md": {
+      "sha256": "bb2786369a5a3f09d6c430d1137b19d910c7c383c504d78ff730053204de66ad",
+      "bytes": 10978,
+      "lines": 103
+    },
+    "04-ASSETS-RENDERING-AND-UI-PIPELINE.md": {
+      "sha256": "154176d56ffed8f536841d6aa08a785d776e24ebd947a4e9208c395fe0fffbda",
+      "bytes": 10092,
+      "lines": 84
+    },
+    "05-PORTING-ROADMAP-AND-SLICES.md": {
+      "sha256": "5bdb973084f3214b0035c9f206f583a710f90a6ef419d3d4e0e2123c57cbe647",
+      "bytes": 10807,
+      "lines": 102
+    },
+    "06-AGENT-PLAYBOOK-AND-VERIFICATION.md": {
+      "sha256": "cbb68887e15170bba7bd00d6c313638c25ce7928699c6949d5466957e4c57db9",
+      "bytes": 9190,
+      "lines": 132
+    },
+    "README.md": {
+      "sha256": "0e3cd6be95101332e4f84d81adb794c0241bf8c89edf633ebc171f76093e4df4",
+      "bytes": 7520,
+      "lines": 61
+    }
+  }
+}

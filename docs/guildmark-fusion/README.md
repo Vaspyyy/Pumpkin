@@ -1,0 +1,61 @@
+<!-- CANONICAL: Vaspyyy/Pumpkin/docs/guildmark-fusion/README.md | Do not edit mirrors directly; run: python3 tools/sync_guildmark_docs.py --update-manifest --sync -->
+
+# Guildmark Fusion — AI Agent Architecture Hub
+
+**Guildmark Fusion** combines **PunyPumpkin** (high-throughput Rust Minecraft 26.3 server), **PunyHorizon** (Vulkan Rust client + GPUI launcher), and **Guildmark** (RPG gameplay specification + 241 MB asset library) into a single **Solo & Co-Op RPG** platform launched from the RPG-stylized **Guildmark Launcher**.
+
+> **Hard Scope Rule:** Solo & Co-Op RPG **only**. No MMO, no official central servers, no vanilla-client fallback, no Java mod loaders, no Bedrock.
+
+---
+
+## Fast Routing Index (Start Here)
+
+Pick the document that matches your task before reading code or writing plans:
+
+| If your task involves... | Read First |
+|---|---|
+| Product vision, Solo & Co-Op scope, Survival vs. RPG boundaries, what to strip | [00-VISION-AND-BOUNDARIES.md](00-VISION-AND-BOUNDARIES.md) |
+| Repo/crate topology, Git-pinned shared crates, sidecar PunyPumpkin, Co-Op rules, persistence & crash recovery, `guildmark:*` protocol | [01-SYSTEM-ARCHITECTURE.md](01-SYSTEM-ARCHITECTURE.md) |
+| ReTerraForged 0.0.36 terrain, versioned worldgen, 14 `RegionKind`s, progression rings, site flattening, far-LOD Capital/Wonder silhouettes | [02-TERRAIN-AND-LOD-REWRITE.md](02-TERRAIN-AND-LOD-REWRITE.md) |
+| Forking `horizon/launcher/` (`gpui-fast`), dark-iron & gold UI/audio, bloat stripping, parallel `<1.5s` boot & TTI benchmarks | [03-GUILDMARK-LAUNCHER-AND-INSTANT-BOOT.md](03-GUILDMARK-LAUNCHER-AND-INSTANT-BOOT.md) |
+| Zero-conversion asset loading (`6,668` OGGs, `1,098` PNGs, `480` anims), persistent namespaced registries, client HUD/Map/Dialogue/Fog | [04-ASSETS-RENDERING-AND-UI-PIPELINE.md](04-ASSETS-RENDERING-AND-UI-PIPELINE.md) |
+| Phase A -> D6 vertical-slice roadmap, Kotlin package-to-crate map (all 53 packages), Definition of Done per slice | [05-PORTING-ROADMAP-AND-SLICES.md](05-PORTING-ROADMAP-AND-SLICES.md) |
+| Build/test/E2E commands (`-p horizon-game` rule!), Cargo `[patch]` local dev, doc sync manifest, TTI benchmarks, git/remote policy | [06-AGENT-PLAYBOOK-AND-VERIFICATION.md](06-AGENT-PLAYBOOK-AND-VERIFICATION.md) |
+
+---
+
+## Repository & Ownership Map
+
+| Role | Local Path | Git Remote (Push Target) | Primary Branch | Responsibility |
+|---|---|---|---|---|
+| **PunyPumpkin** (Canonical Docs Host & Server) | `/home/ransom/.t3/worktrees/Pumpkin/t3-2eef95f6-812ba19077fe7fda` *(or user's Pumpkin checkout)* | `fork` (`https://github.com/Vaspyyy/Pumpkin.git`) — **NEVER `origin`** | `t3/comprehensive-profiler-overhaul` | MC 26.3 server runtime, `Pump` v2 chunks, Starlight, Alternate Current, sidecar hosting, server integration of `guildmark-server` & terrain engine |
+| **PunyHorizon** (Client & Launcher) | `/home/ransom/Projekte/horizon` | `fork` (`https://github.com/Vaspyyy/horizon-fork.git`) — **NEVER `origin`** | `feat/punypumpkin-continental-lod` | Vulkan MC 26.3 client (`horizon-game`), 256-512 chunk far-LODs, `horizon-friends` Co-Op tunnel, forked `guildmark-launcher` (`gpui-fast`), client integration of `guildmark-client` & `guildmark-assets` |
+| **Guildmark** (Frozen Oracle & Asset Source) | `/home/ransom/Projekte/Guildmark` | `origin` (`https://github.com/Vaspyyy/Guildmark.git`) | `main` | Frozen 342k LOC Kotlin/NeoForge 26.3 gameplay/balance oracle + authoritative 241 MB raw assets (`src/main/resources/{assets,data}/guildmark/`) |
+| **Guildmark Rust Workspace** *(created in Phase A/C)* | Canonical shared Rust repo (e.g. `Vaspyyy/guildmark-rust` or dedicated workspace root pinned by Git `rev`) | User's GitHub remote | `main` | Canonical source for `guildmark-protocol`, `guildmark-world`, `guildmark-assets`, `guildmark-server`, `guildmark-client` (and canonical `pumpkin-reterraforged` once migrated from manual vendoring) |
+
+---
+
+## Seven Non-Negotiable Engineering Invariants
+
+Every agent working in any repository must enforce these seven contracts:
+
+1. **Canonical Git-Pinned Shared Crates:** Shared crates (`guildmark-*`, and `pumpkin-reterraforged` once migrated) have **one canonical source** pinned by exact Git `rev` in both `PunyPumpkin` and `PunyHorizon`. Never drift via hand-copied folders; use Cargo `[patch]` overrides during simultaneous local edits and verify matching `Cargo.lock` revisions before committing.
+2. **Manifest-Verified Documentation:** `docs/guildmark-fusion/` is edited **only** in PunyPumpkin, then hashed and mirrored via `python3 tools/sync_guildmark_docs.py --update-manifest --sync`. Every mirror carries [MANIFEST.json](MANIFEST.json) with SHA-256 digests and `doc_version`. Run `--check` before trusting or shipping doc changes.
+3. **Versioned Persistence & Cross-Store Crash Recovery:** Every Chronicle stores RPG state in `<world>/guildmark/chronicle.sqlite` (WAL mode, sequential forward-only `schema_migrations`, pre-migration backups) coordinated with `Pump` v2 chunks via a checkpoint epoch and write-ahead `pending_block_mutations` journal.
+4. **Versioned Worldgen Determinism:** Every Chronicle permanently pins `worldgen_version` + an immutable terrain preset snapshot at creation. Engine terrain upgrades introduce a new `WorldgenVersion` variant — they **never** silently alter terrain, rivers, or landmark footprints in existing Chronicles.
+5. **Persistent Namespaced Registries:** Custom blocks, items, entities, and regions are keyed by immutable `guildmark:<name>` strings mapped to append-only per-world numeric IDs (`registry_id_map`), synced at login via `guildmark:registry_sync`. Adding or retiring content never shifts IDs or corrupts saves.
+6. **Explicit Solo & Co-Op Authority:** Solo and Co-Op both run over a supervised local `127.0.0.1` PunyPumpkin sidecar. Host server is sole gameplay authority; player identity uses persistent UUIDs; world-scoped progression (regions, Wardfires, settlements, story, Empire) and player-scoped state (inventory, rank, instanced boss loot) follow strict ownership rules.
+7. **Real Interactivity Benchmarks (TTI):** Startup performance is tracked separately for **Warm Start**, **Cold Start**, and **New Chronicle Creation**, measuring true **Time-To-Interactive** (frame presented + spawn physics ready + RPG bootstrap applied + live input round-trip acknowledged), never just first Vulkan swapchain present.
+
+---
+
+## Current Phase Status
+
+| Phase | Scope | Status |
+|---|---|---|
+| **Baseline** | Pure-Rust ReTerraForged 0.0.36 (1,024-tall Overworld) live in PunyPumpkin + PunyHorizon 256-chunk Vulkan LODs (`continental_lod` v2) | **Complete** |
+| **Docs & Spec** | Canonical `docs/guildmark-fusion/` + `MANIFEST.json` + automated sync script + `AGENTS.md` across all 3 repos | **Complete** |
+| **Phase A** | Canonical Git-pinned terrain workspace, `WorldgenVersion` pinning, 14 `RegionKind`s, Progression Rings, Landmark flattening, `continental_lod` v3 silhouettes, regional terrain features | **Next** |
+| **Phase B** | Forked `guildmark-launcher` (`gpui-fast`), dark-iron/gold reskin, bloat strip, sidecar PunyPumpkin supervisor, `<1.5s` Warm TTI, 1-click `horizon-friends` Co-Op | Planned |
+| **Phase C** | `guildmark-protocol`, persistent `registry_id_map`, zero-conversion `guildmark-assets`, `chronicle.sqlite` migrations & recovery, core client HUD/Map/Audio | Planned |
+| **Phase D1–D6** | Iterative ports of all 53 Kotlin packages (Combat -> Contracts -> Living World -> Capitals/Story -> Ships/Abyss -> 5-Era Living Empire) | Planned |
