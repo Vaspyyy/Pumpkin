@@ -235,6 +235,7 @@ pub fn lazily_generate_structure(
     mut context: StructureGeneratorContext, // Replaces 5 separate arguments!
     biome_supplier: &dyn BiomeSupplier,
     multi_noise_sampler: &mut MultiNoiseSampler,
+    continental: Option<&crate::generation::continental::ContinentalTerrain>,
 ) -> Option<StructurePosition> {
     let biomes = get_tag_ids(
         RegistryKey::WorldgenBiome,
@@ -246,25 +247,40 @@ pub fn lazily_generate_structure(
     if *key == StructureKeys::Monument {
         let center_x = crate::generation::positions::chunk_pos::get_center_x(context.chunk_x);
         let center_z = crate::generation::positions::chunk_pos::get_center_z(context.chunk_z);
-        let start_y = context
-            .height_sampler
-            .as_deref_mut()
-            .map_or(context.sea_level, |sampler| {
-                sampler.estimate_ocean_floor_height(center_x, center_z)
-            });
-        if !has_valid_biomes(
-            biome_supplier,
-            multi_noise_sampler,
-            context.chunk_x,
-            context.chunk_z,
-            context.sea_level,
-            start_y,
-        ) {
-            return None;
+        if let Some(terrain) = continental {
+            // Validate Ocean Monument against real ReTerraForged deep ocean (not vanilla noise!).
+            let center_pos = pumpkin_util::math::position::BlockPos::new(
+                center_x,
+                context.sea_level,
+                center_z,
+            );
+            if !terrain.allows_vanilla_structure(*key, center_pos, biomes) {
+                return None;
+            }
+        } else {
+            let start_y = context
+                .height_sampler
+                .as_deref_mut()
+                .map_or(context.sea_level, |sampler| {
+                    sampler.estimate_ocean_floor_height(center_x, center_z)
+                });
+            if !has_valid_biomes(
+                biome_supplier,
+                multi_noise_sampler,
+                context.chunk_x,
+                context.chunk_z,
+                context.sea_level,
+                start_y,
+            ) {
+                return None;
+            }
         }
     }
 
     generate_structure_position_checked(*key, structure, context, |start_pos| {
+        if let Some(terrain) = continental {
+            return terrain.allows_vanilla_structure(*key, start_pos, biomes);
+        }
         let biome_x = biome_coords::from_block(start_pos.0.x);
         let biome_y = biome_coords::from_block(start_pos.0.y);
         let biome_z = biome_coords::from_block(start_pos.0.z);

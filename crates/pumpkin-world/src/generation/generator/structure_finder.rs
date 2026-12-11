@@ -238,6 +238,7 @@ fn search_structure_starts(
                                 context,
                                 biome_supplier,
                                 &mut biome_sampler,
+                                noise_generator.continental.as_ref(),
                             )
                         })
                     };

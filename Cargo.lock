@@ -1346,7 +1346,7 @@ dependencies = [
 [[package]]
 name = "guildmark-world"
 version = "0.1.0"
-source = "git+https://github.com/Vaspyyy/guildmark-rust.git?rev=bdac2958d6e6e6224c70e6eb1d7ee4bde1ccde29#bdac2958d6e6e6224c70e6eb1d7ee4bde1ccde29"
+source = "git+https://github.com/Vaspyyy/guildmark-rust.git?rev=64426002af21b830e9eac2e08857f0ef22037800#64426002af21b830e9eac2e08857f0ef22037800"
 dependencies = [
  "pumpkin-reterraforged",
 ]
@@ -2990,7 +2990,7 @@ dependencies = [
 [[package]]
 name = "pumpkin-reterraforged"
 version = "0.1.0"
-source = "git+https://github.com/Vaspyyy/guildmark-rust.git?rev=bdac2958d6e6e6224c70e6eb1d7ee4bde1ccde29#bdac2958d6e6e6224c70e6eb1d7ee4bde1ccde29"
+source = "git+https://github.com/Vaspyyy/guildmark-rust.git?rev=64426002af21b830e9eac2e08857f0ef22037800#64426002af21b830e9eac2e08857f0ef22037800"
 
 [[package]]
 name = "pumpkin-scheduler"

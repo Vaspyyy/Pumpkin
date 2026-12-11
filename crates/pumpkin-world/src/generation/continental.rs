@@ -10,12 +10,13 @@ use std::sync::Arc;
 
 use guildmark_world::{
     ContinentalLodHandshake, GuildmarkColumn, GuildmarkWorld, LandmarkSurface, NearbyLandmarks,
-    RegionKind, RegionalFeatureHint, WorldgenVersion,
+    RegionKind, RegionalFeatureHint, SilhouetteMaterial, WorldgenVersion,
 };
-use pumpkin_data::{Block, BlockStateId, chunk::Biome};
+use pumpkin_data::{Block, BlockStateId, chunk::Biome, structures::StructureKeys};
 use pumpkin_reterraforged::RtfColumn;
 use pumpkin_reterraforged::cell::{BiomeType, TerrainType};
 use pumpkin_reterraforged::strata::{RockKind, SurfaceKind};
+use pumpkin_util::math::position::BlockPos;
 use serde::{Deserialize, Serialize};
 
 /// Standard Overworld sea level.
@@ -501,10 +502,101 @@ impl ContinentalTerrain {
         base
     }
 
+    /// Validates whether a vanilla Overworld structure may start at `start_pos` using the REAL
+    /// `ReTerraForged` / `Guildmark V2` continental biome, real surface height (preventing
+    /// inland shipwrecks), and Guildmark landmark exclusion zones (preventing vanilla villages
+    /// from stomping on Capitals, Villages, Wardfires, or Wonders).
+    #[must_use]
+    pub fn allows_vanilla_structure(
+        &self,
+        key: StructureKeys,
+        start_pos: BlockPos,
+        allowed_biomes: &[u16],
+    ) -> bool {
+        let x = start_pos.0.x;
+        let z = start_pos.0.z;
+        let col = self.sample_column(x, z);
+
+        // 1. Validate against the REAL continental biome (never vanilla Mojang multi-noise!).
+        if !allowed_biomes.contains(&u16::from(col.biome_id)) {
+            return false;
+        }
+
+        // 2. Enforce real terrain elevation for ocean & coastal structures.
+        match key {
+            StructureKeys::Shipwreck
+            | StructureKeys::OceanRuinCold
+            | StructureKeys::OceanRuinWarm
+            | StructureKeys::Monument
+                if !col.is_ocean || col.surface_y >= SEA_LEVEL - 2 =>
+            {
+                return false;
+            }
+            StructureKeys::ShipwreckBeached | StructureKeys::BuriedTreasure
+                if col.surface_y > SEA_LEVEL + 3
+                    || (!col.is_ocean && !col.rtf.terrain.is_coast()) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+
+        // 3. Keep vanilla surface structures cleanly outside Guildmark V2 landmark pads.
+        let is_underground = matches!(
+            key,
+            StructureKeys::Mineshaft
+                | StructureKeys::MineshaftMesa
+                | StructureKeys::Stronghold
+                | StructureKeys::AncientCity
+                | StructureKeys::TrialChambers
+        );
+        is_underground || !self.world.is_in_structure_exclusion(x, z)
+    }
+
     /// Finds a scenic, safe inland spawn position `(x, surface_y + 1, z)`.
     #[must_use]
     pub fn find_spawn_position(&self) -> (i32, i32, i32) {
         self.world.find_spawn_position()
+    }
+}
+
+/// Maps a [`SilhouetteMaterial`] from `guildmark-world` into weathered playable Minecraft blocks
+/// for real starter Capital curtain walls, corner bastions, Citadel Keep, and Village wells.
+#[inline]
+#[must_use]
+pub fn silhouette_material_to_state(
+    mat: SilhouetteMaterial,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> BlockStateId {
+    let h = fast_pos_hash(x, y, z);
+    match mat {
+        SilhouetteMaterial::StoneWall => match h & 7 {
+            0 => Block::MOSSY_STONE_BRICKS.default_state.id,
+            1 => Block::CRACKED_STONE_BRICKS.default_state.id,
+            _ => Block::STONE_BRICKS.default_state.id,
+        },
+        SilhouetteMaterial::DarkRoof => match h & 3 {
+            0 => Block::CRACKED_DEEPSLATE_TILES.default_state.id,
+            _ => Block::DEEPSLATE_TILES.default_state.id,
+        },
+        SilhouetteMaterial::KeepStone => match h & 7 {
+            0 | 1 => Block::POLISHED_ANDESITE.default_state.id,
+            2 => Block::CHISELED_STONE_BRICKS.default_state.id,
+            _ => Block::STONE_BRICKS.default_state.id,
+        },
+        SilhouetteMaterial::GoldBeacon => Block::GLOWSTONE.default_state.id,
+        SilhouetteMaterial::TimberHall => Block::SPRUCE_LOG.default_state.id,
+        SilhouetteMaterial::HarbourStone => match h & 3 {
+            0 => Block::POLISHED_ANDESITE.default_state.id,
+            _ => Block::STONE_BRICKS.default_state.id,
+        },
+        SilhouetteMaterial::WonderMarble => match h & 3 {
+            0 => Block::CALCITE.default_state.id,
+            _ => Block::QUARTZ_BRICKS.default_state.id,
+        },
+        SilhouetteMaterial::WonderGold => Block::GOLD_BLOCK.default_state.id,
     }
 }
 
@@ -575,10 +667,10 @@ fn landmark_surface_blocks(col: &ColumnSample, x: i32, z: i32) -> Option<Surface
             })
         }
         LandmarkSurface::CapitalHarbourQuay => {
-            let top = if ((x ^ z) & 2) == 0 {
-                Block::SPRUCE_PLANKS.default_state.id
-            } else {
-                Block::POLISHED_ANDESITE.default_state.id
+            let top = match h & 7 {
+                0 => Block::MOSSY_STONE_BRICKS.default_state.id,
+                1 | 2 => Block::POLISHED_ANDESITE.default_state.id,
+                _ => Block::STONE_BRICKS.default_state.id,
             };
             Some(SurfaceBlocks {
                 top_id: top,
@@ -925,6 +1017,24 @@ pub const fn fast_pos_hash(x: i32, y: i32, z: i32) -> u32 {
     h ^ (h >> 16)
 }
 
+/// Cached process-level `GUILDMARK_WONDERS_MASK` preview mask used to align Era V World-Wonder
+/// chunk masonry with the `continental_lod` v3 handshake.
+#[must_use]
+pub fn env_wonders_mask() -> u64 {
+    static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        std::env::var("GUILDMARK_WONDERS_MASK")
+            .ok()
+            .and_then(|raw| {
+                let t = raw.trim();
+                t.strip_prefix("0x")
+                    .or_else(|| t.strip_prefix("0X"))
+                    .map_or_else(|| t.parse::<u64>().ok(), |hex| u64::from_str_radix(hex, 16).ok())
+            })
+            .unwrap_or(0)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,6 +1049,44 @@ mod tests {
         );
         let spawn_col = terrain.sample_column(sx, sz);
         assert_eq!(spawn_col.surface_y + 1, sy);
+    }
+
+    #[test]
+    fn structure_validation_rejects_inland_shipwrecks_and_capital_villages() {
+        let terrain = ContinentalTerrain::new(12_345_678);
+        let (sx, sy, sz) = terrain.find_spawn_position();
+        let ocean_biomes = [u16::from(Biome::OCEAN.id), u16::from(Biome::DEEP_OCEAN.id)];
+        assert!(
+            !terrain.allows_vanilla_structure(
+                StructureKeys::Shipwreck,
+                BlockPos::new(sx, sy, sz),
+                &ocean_biomes,
+            ),
+            "shipwreck must never spawn on dry inland terrain"
+        );
+
+        let snowy_biomes = [u16::from(Biome::SNOWY_PLAINS.id)];
+        assert!(
+            !terrain.allows_vanilla_structure(
+                StructureKeys::VillageSnowy,
+                BlockPos::new(sx, sy, sz),
+                &snowy_biomes,
+            ),
+            "snowy village must never spawn in warm Heartland spawn"
+        );
+
+        if let Some(cap) = terrain.nearby_landmarks(sx, sz).nearest_capital {
+            let cap_col = terrain.sample_column(cap.x, cap.z);
+            let matching_biome = [u16::from(cap_col.biome_id)];
+            assert!(
+                !terrain.allows_vanilla_structure(
+                    StructureKeys::VillagePlains,
+                    BlockPos::new(cap.x, cap.base_y, cap.z),
+                    &matching_biome,
+                ),
+                "vanilla village must never overlap a Guildmark Capital footprint"
+            );
+        }
     }
 
     #[test]

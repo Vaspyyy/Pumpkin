@@ -1478,7 +1478,46 @@ impl ProtoChunk {
         let mut cols = Vec::with_capacity(256);
         terrain.fill_chunk_columns(self.x, self.z, &mut cols);
 
-        // Ensure snow layers and Wardfire shrine pillars placed above `surface_y` have sections.
+        // Pre-compute any Guildmark V2 real starter masonry (Capital walls/gates/bastions/keep,
+        // Village crossroads well, or built Era V World-Wonder spires) for this chunk!
+        let is_v2 = terrain.worldgen_version() == guildmark_world::WorldgenVersion::V2;
+        let chunk_regions = if is_v2 {
+            terrain.world().chunk_regions(self.x, self.z)
+        } else {
+            Vec::new()
+        };
+        let wonders_mask = crate::generation::continental::env_wonders_mask();
+        let mut struct_spans: [Option<guildmark_world::ChunkStructureSpan>; 256] = [None; 256];
+        let mut max_struct_top_y: Option<i32> = None;
+        if is_v2 && !chunk_regions.is_empty() {
+            let world_era = if wonders_mask != 0 { 5 } else { 1 };
+            for lz in 0..16i32 {
+                let z = start_z + lz;
+                for lx in 0..16i32 {
+                    let x = start_x + lx;
+                    let idx = (lz * 16 + lx) as usize;
+                    if let Some(span) = guildmark_world::sample_chunk_structure(
+                        &chunk_regions,
+                        x,
+                        z,
+                        cols[idx].surface_y,
+                        world_era,
+                        wonders_mask,
+                    ) {
+                        let top = span
+                            .roof_top_y
+                            .unwrap_or(span.wall_top_y)
+                            .max(span.wall_top_y)
+                            + i32::from(span.place_lantern);
+                        let clamped = top.min(max_world_y);
+                        max_struct_top_y = Some(max_struct_top_y.map_or(clamped, |m| m.max(clamped)));
+                        struct_spans[idx] = Some(span);
+                    }
+                }
+            }
+        }
+
+        // Ensure snow layers, Wardfire shrine pillars, and Capital starter masonry have sections.
         let max_above_y = cols
             .iter()
             .filter(|c| {
@@ -1490,6 +1529,9 @@ impl ProtoChunk {
                     || c.gm.region.kind == Some(guildmark_world::RegionKind::Marsh)
             })
             .map(|c| (c.surface_y + 2).min(max_world_y))
+            .max()
+            .into_iter()
+            .chain(max_struct_top_y)
             .max();
         if let Some(top_above_y) = max_above_y {
             let local_y = (top_above_y - min_y_i32).clamp(0, chunk_height - 1);
@@ -1601,6 +1643,43 @@ impl ProtoChunk {
                             && self.flat_block_map[above_idx] == BlockStateId::AIR
                         {
                             self.flat_block_map[above_idx] = snow_layer_id;
+                        }
+                    }
+                }
+
+                // 1b. Guildmark V2 real playable Capital walls/gates/bastions/keep & Village wells
+                //     (1-to-1 with PunyHorizon far-LOD silhouettes!).
+                if let Some(span) = struct_spans[(local_z * 16 + local_x) as usize] {
+                    use crate::generation::continental::silhouette_material_to_state;
+                    let lantern_id = Block::LANTERN.default_state.id;
+                    let start_y = span.start_y.max(min_y_i32);
+                    let wall_top = span.wall_top_y.min(max_world_y);
+                    for y in start_y..=wall_top {
+                        let ly = y - min_y_i32;
+                        let idx = Self::local_pos_to_block_index(local_x, ly, local_z);
+                        if idx < map_len {
+                            self.flat_block_map[idx] =
+                                silhouette_material_to_state(span.wall_material, x, y, z);
+                        }
+                    }
+                    let mut top_placed = wall_top;
+                    if let Some(roof_top) = span.roof_top_y {
+                        let rt = roof_top.min(max_world_y);
+                        for y in (wall_top + 1).max(start_y)..=rt {
+                            let ly = y - min_y_i32;
+                            let idx = Self::local_pos_to_block_index(local_x, ly, local_z);
+                            if idx < map_len {
+                                self.flat_block_map[idx] =
+                                    silhouette_material_to_state(span.roof_material, x, y, z);
+                            }
+                        }
+                        top_placed = top_placed.max(rt);
+                    }
+                    if span.place_lantern && top_placed < max_world_y {
+                        let ly = top_placed + 1 - min_y_i32;
+                        let idx = Self::local_pos_to_block_index(local_x, ly, local_z);
+                        if idx < map_len {
+                            self.flat_block_map[idx] = lantern_id;
                         }
                     }
                 }
@@ -2848,6 +2927,7 @@ impl ProtoChunk {
                     context,
                     &generator.biome_supplier,
                     mns,
+                    generator.continental.as_ref(),
                 )
             });
 
@@ -2999,6 +3079,7 @@ impl ProtoChunk {
                                 context,
                                 &biome_supplier,
                                 mns,
+                                generator.continental.as_ref(),
                             )
                         },
                     );
