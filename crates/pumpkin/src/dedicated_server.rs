@@ -1,16 +1,21 @@
 use std::{
+    io::Write,
     process::exit,
     sync::{Arc, atomic::Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use pumpkin::DedicatedServerOptions;
 use pumpkin_config::{LoadConfiguration, PumpkinConfig};
 use pumpkin_core::{
-    PumpkinServer, SERVER_EXIT_CODE, data::VanillaData, plugin::loader::PluginLoader,
+    PumpkinServer, SERVER_EXIT_CODE, SHOULD_STOP, data::VanillaData, plugin::loader::PluginLoader,
+    stop_server,
 };
 use pumpkin_data::packet::CURRENT_MC_VERSION;
-use pumpkin_util::text::{TextComponent, color::NamedColor};
+use pumpkin_util::{
+    GameMode,
+    text::{TextComponent, color::NamedColor},
+};
 #[cfg(feature = "wasm-plugins")]
 use pumpkin_wasm_host::WasmPluginLoader;
 use tracing::{debug, info, warn};
@@ -21,9 +26,52 @@ const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub async fn run(options: DedicatedServerOptions) {
     let time = Instant::now();
 
+    if let Some(ref world_dir) = options.world_dir {
+        let _ = std::fs::create_dir_all(world_dir);
+        if let Err(err) = std::env::set_current_dir(world_dir) {
+            tracing::error!(
+                "Failed to enter sidecar world directory {}: {err}",
+                world_dir.display()
+            );
+            exit(1);
+        }
+    }
+
     let exec_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
-    let config = PumpkinConfig::load(&exec_dir);
+    let mut config = PumpkinConfig::load(&exec_dir);
+
+    if let Some(ref bind_str) = options.bind_addr {
+        match bind_str.parse() {
+            Ok(addr) => {
+                config.advanced.networking.java.enabled = true;
+                config.advanced.networking.java.address = addr;
+            }
+            Err(err) => {
+                tracing::error!("Invalid --bind address '{bind_str}': {err}");
+                exit(1);
+            }
+        }
+    }
+    if let Some(ref seed_override) = options.seed {
+        config.basic.seed = pumpkin_util::world_seed::Seed::from(seed_override.as_str());
+    }
+    if let Some(ref gm_str) = options.gamemode {
+        config.basic.default_gamemode = match gm_str.to_ascii_lowercase().as_str() {
+            "creative" => GameMode::Creative,
+            "adventure" => GameMode::Adventure,
+            "spectator" => GameMode::Spectator,
+            _ => GameMode::Survival,
+        };
+    }
+    if options.offline {
+        config.advanced.networking.java.online_mode = false;
+        config.advanced.networking.java.encryption = false;
+    }
+
+    if let Some(parent_pid) = options.parent_pid {
+        spawn_parent_watchdog(parent_pid);
+    }
 
     if options.init_settings {
         exit(0);
@@ -161,14 +209,41 @@ pub async fn run(options: DedicatedServerOptions) {
     );
     let advanced_config = &pumpkin_server.server.advanced_config;
     if advanced_config.networking.java.enabled {
+        let bound_addr = pumpkin_server
+            .bound_java_addr()
+            .unwrap_or(advanced_config.networking.java.address);
         info!(
             "Server is now running. Connect using port: {} {}",
             TextComponent::text("Java Edition:")
                 .color_named(NamedColor::Yellow)
                 .to_pretty_console(),
-            TextComponent::text(format!("{}", advanced_config.networking.java.address))
+            TextComponent::text(format!("{bound_addr}"))
                 .color_named(NamedColor::DarkBlue)
                 .to_pretty_console()
+        );
+
+        let snap = pumpkin_server
+            .server
+            .worlds
+            .load()
+            .first()
+            .map(|w| w.level.guildmark_snapshot);
+        let (wg_ver, seed, era, wonders) = snap.map_or((2, 0i64, 1, 0), |s| {
+            (
+                s.worldgen_version,
+                s.seed,
+                s.world_era,
+                s.built_wonders_mask,
+            )
+        });
+        emit_sidecar_ready(
+            bound_addr.port(),
+            wg_ver,
+            seed,
+            era,
+            wonders,
+            time_elapsed.as_millis(),
+            options.ready_file.as_deref(),
         );
     }
 
@@ -182,6 +257,57 @@ pub async fn run(options: DedicatedServerOptions) {
     );
 
     exit(SERVER_EXIT_CODE.load(Ordering::Acquire));
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "machine-readable sidecar readiness signal consumed by guildmark-launcher"
+)]
+fn emit_sidecar_ready(
+    port: u16,
+    worldgen_version: u32,
+    seed: i64,
+    world_era: u8,
+    built_wonders_mask: u64,
+    boot_ms: u128,
+    ready_file: Option<&std::path::Path>,
+) {
+    if let Some(path) = ready_file {
+        let json = format!(
+            "{{\"port\":{port},\"worldgen_version\":{worldgen_version},\"seed\":{seed},\"world_era\":{world_era},\"built_wonders_mask\":{built_wonders_mask},\"boot_ms\":{boot_ms}}}\n"
+        );
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+    println!(
+        "GUILDMARK_READY port={port} worldgen_version={worldgen_version} seed={seed} era={world_era} wonders=0x{built_wonders_mask:x} boot_ms={boot_ms}"
+    );
+    let _ = std::io::stdout().flush();
+}
+
+fn spawn_parent_watchdog(parent_pid: u32) {
+    let _ = std::thread::Builder::new()
+        .name("Sidecar-Watchdog".into())
+        .spawn(move || {
+            #[cfg(target_os = "linux")]
+            let proc_path = std::path::PathBuf::from(format!("/proc/{parent_pid}"));
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                if SHOULD_STOP.load(Ordering::Acquire) {
+                    break;
+                }
+                #[cfg(target_os = "linux")]
+                if !proc_path.exists() {
+                    warn!("Parent launcher (pid {parent_pid}) exited; shutting down sidecar cleanly...");
+                    stop_server();
+                    break;
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = parent_pid;
+            }
+        });
 }
 
 fn print_support_links_and_warning() {

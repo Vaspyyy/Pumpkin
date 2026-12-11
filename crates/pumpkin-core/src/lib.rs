@@ -398,6 +398,14 @@ impl PumpkinServer {
         })
     }
 
+    /// Returns the actual bound Java TCP socket address (resolving ephemeral port `0`).
+    #[must_use]
+    pub fn bound_java_addr(&self) -> Option<SocketAddr> {
+        self.tcp_listener
+            .as_ref()
+            .and_then(|listener| listener.local_addr().ok())
+    }
+
     async fn bind_java(address: SocketAddr) -> Result<TcpListener, ServerSetupError> {
         TcpListener::bind(address).await.map_err(|e| {
             match e.kind() {

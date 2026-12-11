@@ -1445,7 +1445,22 @@ impl JavaClient {
                 );
                 server.plugin_manager.fire_blocking(server, event);
 
-                if channel_str == "minecraft:register" {
+                if channel_str == "guildmark:session" {
+                    // Guildmark Fusion session control & TTI interactivity probe:
+                    //   [1u8, nonce: u64 LE] -> echo [2u8, nonce: u64 LE] immediately for real RTT TTI
+                    if payload.data.len() >= 9 && payload.data[0] == 1 {
+                        let mut ack = [0u8; 9];
+                        ack[0] = 2;
+                        ack[1..9].copy_from_slice(&payload.data[1..9]);
+                        self.try_send_packet(
+                            &pumpkin_protocol::java::client::play::CCustomPayload::new(
+                                "guildmark:session",
+                                &ack,
+                            ),
+                        );
+                        self.flush_channel();
+                    }
+                } else if channel_str == "minecraft:register" {
                     if let Ok(channels_data) = std::str::from_utf8(payload.data) {
                         for ch in channels_data.split('\0') {
                             if !ch.is_empty() {

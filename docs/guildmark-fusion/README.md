@@ -56,6 +56,6 @@ Every agent working in any repository must enforce these seven contracts:
 | **Baseline** | Pure-Rust ReTerraForged 0.0.36 (1,024-tall Overworld) live in PunyPumpkin + PunyHorizon 256-chunk Vulkan LODs (`continental_lod` v2) | **Complete** |
 | **Docs & Spec** | Canonical `docs/guildmark-fusion/` + `MANIFEST.json` + automated sync script + `AGENTS.md` across all 3 repos | **Complete** |
 | **Phase A** | Canonical Git-pinned `Vaspyyy/guildmark-rust`, `WorldgenVersion` V1/V2 pinning, 14 `RegionKind`s, Progression Rings, Capital/Village/Road/Wardfire/Wonder flattening, `continental_lod` v3 silhouettes, regional terrain features | **Complete** |
-| **Phase B** | Forked `guildmark-launcher` (`gpui-fast`), dark-iron/gold reskin, bloat strip, sidecar PunyPumpkin supervisor, `<1.5s` Warm TTI, 1-click `horizon-friends` Co-Op | **Next** |
-| **Phase C** | `guildmark-protocol`, persistent `registry_id_map`, zero-conversion `guildmark-assets`, `chronicle.sqlite` migrations & recovery, core client HUD/Map/Audio | Planned |
+| **Phase B** | Forked `guildmark-launcher` (`gpui-fast`), dark-iron/gold raster UI + Guildmark OGG audio, sidecar PunyPumpkin supervisor (`--bind 127.0.0.1:0`, `--parent-pid` watchdog), `1.01s` Warm / `1.73s` Cold / `1.39s` New Chronicle TTI, 1-click `horizon-friends` encrypted Co-Op | **Complete** |
+| **Phase C** | `guildmark-protocol`, persistent `registry_id_map`, zero-conversion `guildmark-assets`, `chronicle.sqlite` migrations & recovery, core client HUD/Map/Audio | **Next** |
 | **Phase D1–D6** | Iterative ports of all 53 Kotlin packages (Combat -> Contracts -> Living World -> Capitals/Story -> Ships/Abyss -> 5-Era Living Empire) | Planned |

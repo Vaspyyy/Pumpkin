@@ -59,6 +59,27 @@ pub struct DedicatedServerOptions {
     pub profile_on_start: bool,
     #[arg(long = "profile-http")]
     pub profile_http: Option<String>,
+    /// Sidecar mode: working/chronicle directory containing `pumpkin.toml` and `world/`.
+    #[arg(long = "world")]
+    pub world_dir: Option<PathBuf>,
+    /// Sidecar mode: override Java bind address (supports ephemeral `127.0.0.1:0`).
+    #[arg(long = "bind")]
+    pub bind_addr: Option<String>,
+    /// Sidecar mode: override world seed for new Chronicles.
+    #[arg(long = "seed")]
+    pub seed: Option<String>,
+    /// Sidecar mode: override default gamemode (`survival`, `creative`, `adventure`, `spectator`).
+    #[arg(long = "gamemode")]
+    pub gamemode: Option<String>,
+    /// Sidecar mode: force offline loopback auth (`online_mode = false`, `encryption = false`).
+    #[arg(long = "offline")]
+    pub offline: bool,
+    /// Sidecar mode: parent launcher PID watchdog (cleanly saves & exits if parent dies).
+    #[arg(long = "parent-pid")]
+    pub parent_pid: Option<u32>,
+    /// Sidecar mode: write machine-readable ready JSON once TCP is bound.
+    #[arg(long = "ready-file")]
+    pub ready_file: Option<PathBuf>,
 }
 
 fn parse_dedicated_args(
@@ -72,13 +93,22 @@ fn parse_dedicated_args(
             .split_once('=')
             .map_or((arg.as_str(), false), |(flag, _)| (flag, true));
         match flag {
-            "--convert-world" | "--profile-http" => {
+            "--convert-world"
+            | "--profile-http"
+            | "--world"
+            | "--bind"
+            | "--seed"
+            | "--gamemode"
+            | "--parent-pid"
+            | "--ready-file" => {
                 known.push(arg);
                 if !inline_value {
                     known.extend(args.next_if(|value| !value.starts_with('-')));
                 }
             }
-            "--init-settings" | "--initSettings" | "--profile-on-start" => known.push(arg),
+            "--init-settings" | "--initSettings" | "--profile-on-start" | "--offline" => {
+                known.push(arg);
+            }
             _ => warn_unknown(&arg),
         }
     }
