@@ -1344,6 +1344,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "guildmark-world"
+version = "0.1.0"
+source = "git+https://github.com/Vaspyyy/guildmark-rust.git?rev=bdac2958d6e6e6224c70e6eb1d7ee4bde1ccde29#bdac2958d6e6e6224c70e6eb1d7ee4bde1ccde29"
+dependencies = [
+ "pumpkin-reterraforged",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2686,6 +2694,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "futures",
+ "guildmark-world",
  "hex",
  "hmac",
  "indexmap",
@@ -2981,6 +2990,7 @@ dependencies = [
 [[package]]
 name = "pumpkin-reterraforged"
 version = "0.1.0"
+source = "git+https://github.com/Vaspyyy/guildmark-rust.git?rev=bdac2958d6e6e6224c70e6eb1d7ee4bde1ccde29#bdac2958d6e6e6224c70e6eb1d7ee4bde1ccde29"
 
 [[package]]
 name = "pumpkin-scheduler"
@@ -3123,6 +3133,7 @@ dependencies = [
  "dashmap",
  "flate2",
  "futures",
+ "guildmark-world",
  "lz4-java-wrc",
  "md5",
  "pumpkin-config",

@@ -69,18 +69,45 @@ pub fn get_world_gen_with_all_settings(
     biome_source: Option<&crate::world_info::BiomeSource>,
     structure_overrides: Option<&[String]>,
 ) -> Box<generator::WorldGenerator> {
+    get_world_gen_with_version(
+        seed,
+        dimension,
+        is_flat,
+        flat_layers,
+        flat_biome,
+        generator_settings,
+        biome_source,
+        structure_overrides,
+        guildmark_world::WorldgenVersion::LATEST,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+#[must_use]
+pub fn get_world_gen_with_version(
+    seed: Seed,
+    dimension: Dimension,
+    is_flat: bool,
+    flat_layers: Vec<generator::FlatLayer>,
+    flat_biome: String,
+    generator_settings: Option<&str>,
+    biome_source: Option<&crate::world_info::BiomeSource>,
+    structure_overrides: Option<&[String]>,
+    worldgen_version: guildmark_world::WorldgenVersion,
+) -> Box<generator::WorldGenerator> {
     if is_flat {
         Box::new(generator::WorldGenerator::Flat(Box::new(
             generator::flat::FlatGenerator::new(seed, dimension, flat_layers, flat_biome),
         )))
     } else {
         Box::new(generator::WorldGenerator::Noise(Box::new(
-            VanillaGenerator::new_with_all_settings(
+            VanillaGenerator::new_with_version(
                 seed,
                 dimension,
                 generator_settings,
                 biome_source,
                 structure_overrides,
+                worldgen_version,
             ),
         )))
     }

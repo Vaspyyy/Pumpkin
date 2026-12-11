@@ -1478,14 +1478,21 @@ impl ProtoChunk {
         let mut cols = Vec::with_capacity(256);
         terrain.fill_chunk_columns(self.x, self.z, &mut cols);
 
-        // Ensure snow layers placed at `surface_y + 1` have an allocated section.
-        let max_snow_y = cols
+        // Ensure snow layers and Wardfire shrine pillars placed above `surface_y` have sections.
+        let max_above_y = cols
             .iter()
-            .filter(|c| c.rtf.has_snow && c.rtf.snow_layers > 0)
-            .map(|c| (c.surface_y + 1).min(max_world_y))
+            .filter(|c| {
+                (c.rtf.has_snow && c.rtf.snow_layers > 0)
+                    || matches!(
+                        c.gm.landmark,
+                        guildmark_world::LandmarkSurface::WardfireDais { .. }
+                    )
+                    || c.gm.region.kind == Some(guildmark_world::RegionKind::Marsh)
+            })
+            .map(|c| (c.surface_y + 2).min(max_world_y))
             .max();
-        if let Some(top_snow_y) = max_snow_y {
-            let local_y = (top_snow_y - min_y_i32).clamp(0, chunk_height - 1);
+        if let Some(top_above_y) = max_above_y {
+            let local_y = (top_above_y - min_y_i32).clamp(0, chunk_height - 1);
             if Self::local_pos_to_block_index(15, local_y, 15) >= self.flat_block_map.len() {
                 self.reserve_block_section(local_y);
             }
@@ -1561,20 +1568,51 @@ impl ProtoChunk {
                     }
                 }
 
-                // Optional natural snow blanket on cold/alpine slopes (stripped off steep cliffs).
-                if surf.place_snow_layer
-                    && let Some(ty) = placed_top_y
-                    && ty < max_world_y
-                {
-                    let above_local = ty + 1 - min_y_i32;
-                    let above_idx = Self::local_pos_to_block_index(local_x, above_local, local_z);
-                    if above_idx < map_len && self.flat_block_map[above_idx] == BlockStateId::AIR {
-                        self.flat_block_map[above_idx] = snow_layer_id;
+                // Optional above-surface accents (Wardfire shrine, marsh bog lanterns/moss) or snow.
+                if let Some(ty) = placed_top_y {
+                    if let Some(first_id) = surf.above_first
+                        && ty < max_world_y
+                    {
+                        let idx1 = Self::local_pos_to_block_index(
+                            local_x,
+                            ty + 1 - min_y_i32,
+                            local_z,
+                        );
+                        if idx1 < map_len && self.flat_block_map[idx1] == BlockStateId::AIR {
+                            self.flat_block_map[idx1] = first_id;
+                        }
+                        if let Some(second_id) = surf.above_second
+                            && ty + 2 <= max_world_y
+                        {
+                            let idx2 = Self::local_pos_to_block_index(
+                                local_x,
+                                ty + 2 - min_y_i32,
+                                local_z,
+                            );
+                            if idx2 < map_len && self.flat_block_map[idx2] == BlockStateId::AIR {
+                                self.flat_block_map[idx2] = second_id;
+                            }
+                        }
+                    } else if surf.place_snow_layer && ty < max_world_y {
+                        let above_local = ty + 1 - min_y_i32;
+                        let above_idx =
+                            Self::local_pos_to_block_index(local_x, above_local, local_z);
+                        if above_idx < map_len
+                            && self.flat_block_map[above_idx] == BlockStateId::AIR
+                        {
+                            self.flat_block_map[above_idx] = snow_layer_id;
+                        }
                     }
                 }
 
-                // 2. Fast deepslate transition (y <= 7) and bedrock floor (min_y..min_y+5).
-                let deep_top = max_y.min(7);
+                // 2. Fast deepslate transition (y <= 7), CRYSTAL deep cavern veins, and bedrock floor.
+                let deep_top = max_y.min(12);
+                let in_crystal_cell = terrain.worldgen_version()
+                    == guildmark_world::WorldgenVersion::V2
+                    && terrain.underground_region(x, 0, z, col.surface_y)
+                        == Some(guildmark_world::RegionKind::Crystal);
+                let amethyst_id = Block::AMETHYST_BLOCK.default_state.id;
+                let calcite_id = Block::CALCITE.default_state.id;
                 if deep_top >= min_y_i32 {
                     for y in (min_y_i32..=deep_top).rev() {
                         let local_y = y - min_y_i32;
@@ -1590,7 +1628,28 @@ impl ProtoChunk {
                             self.flat_block_map[flat_idx] = bedrock_id;
                             continue;
                         }
-                        if state_id == stone_id
+                        if in_crystal_cell && state_id == stone_id && y < col.surface_y - 26 {
+                            let above_air = y < max_world_y
+                                && Self::local_pos_to_block_index(local_x, local_y + 1, local_z)
+                                    < map_len
+                                && self.flat_block_map[Self::local_pos_to_block_index(
+                                    local_x,
+                                    local_y + 1,
+                                    local_z,
+                                )] == BlockStateId::AIR;
+                            if above_air {
+                                let ch = fast_pos_hash(x, y, z) & 7;
+                                if ch <= 1 {
+                                    self.flat_block_map[flat_idx] = amethyst_id;
+                                    continue;
+                                } else if ch == 2 {
+                                    self.flat_block_map[flat_idx] = calcite_id;
+                                    continue;
+                                }
+                            }
+                        }
+                        if y <= 7
+                            && state_id == stone_id
                             && (y <= 0 || (fast_pos_hash(x, y, z) & 7) < (8 - y) as u32)
                         {
                             self.flat_block_map[flat_idx] = deepslate_id;

@@ -1,21 +1,112 @@
-//! Real `ReTerraForged` 0.0.36 Overworld terrain wrapper for `PunyPumpkin` (1,024-block tall world).
+//! Versioned `GuildmarkWorld` + `ReTerraForged` 0.0.36 Overworld terrain wrapper for `PunyPumpkin`.
 //!
-//! Delegates 100% of terrain, river network, lake, wetland, climate, hydraulic droplet erosion,
-//! smoothing, steepness, and geological strata evaluation to the shared pure-Rust
-//! `pumpkin_reterraforged::RtfWorld` crate — identical bit-for-bit to Horizon Client's
-//! 256-512+ chunk Vulkan far-LOD generator.
+//! Delegates terrain, progression rings, 14 `RegionKind`s, deterministic landmark site flattening,
+//! rivers, hydraulic erosion, and strata to the canonical Git-pinned `guildmark-world` +
+//! `pumpkin-reterraforged` workspace — identical bit-for-bit to `PunyHorizon`'s 256–512+ chunk
+//! Vulkan far-LOD generator.
 
+use std::path::Path;
 use std::sync::Arc;
 
+use guildmark_world::{
+    ContinentalLodHandshake, GuildmarkColumn, GuildmarkWorld, LandmarkSurface, NearbyLandmarks,
+    RegionKind, RegionalFeatureHint, WorldgenVersion,
+};
 use pumpkin_data::{Block, BlockStateId, chunk::Biome};
+use pumpkin_reterraforged::RtfColumn;
 use pumpkin_reterraforged::cell::{BiomeType, TerrainType};
 use pumpkin_reterraforged::strata::{RockKind, SurfaceKind};
-use pumpkin_reterraforged::{RtfColumn, RtfWorld};
+use serde::{Deserialize, Serialize};
 
 /// Standard Overworld sea level.
 pub const SEA_LEVEL: i32 = 63;
 /// Deep underground lava lake level.
 pub const DEEP_LAVA_LEVEL: i32 = -54;
+
+/// Immutable per-Chronicle worldgen metadata stored in `<world>/guildmark/worldgen_snapshot.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldgenSnapshot {
+    pub worldgen_version: u32,
+    pub seed: i64,
+    pub world_era: u8,
+    pub built_wonders_mask: u64,
+}
+
+impl WorldgenSnapshot {
+    #[must_use]
+    pub const fn version(&self) -> WorldgenVersion {
+        match WorldgenVersion::from_u32(self.worldgen_version) {
+            Some(v) => v,
+            None => WorldgenVersion::V1,
+        }
+    }
+
+    /// Loads `<world>/guildmark/worldgen_snapshot.json`, or creates and persists one atomically.
+    ///
+    /// Legacy worlds that already contain chunk files in `region_folder` without a snapshot are
+    /// automatically pinned to [`WorldgenVersion::V1`] so existing saves are never altered.
+    #[must_use]
+    pub fn load_or_create(root_folder: &Path, region_folder: &Path, seed: i64) -> Self {
+        let gm_dir = root_folder.join("guildmark");
+        let snap_path = gm_dir.join("worldgen_snapshot.json");
+
+        let mut snap = if let Ok(raw) = std::fs::read_to_string(&snap_path)
+            && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
+        {
+            parsed
+        } else {
+            let has_existing_chunks = std::fs::read_dir(region_folder).is_ok_and(|mut it| {
+                it.any(|entry| {
+                    entry.is_ok_and(|e| {
+                        let name = e.file_name();
+                        let s = name.to_string_lossy();
+                        s.ends_with(".pump") || s.ends_with(".mca")
+                    })
+                })
+            });
+            let pinned_version = if has_existing_chunks {
+                WorldgenVersion::V1
+            } else {
+                WorldgenVersion::LATEST
+            };
+            let created = Self {
+                worldgen_version: pinned_version.as_u32(),
+                seed,
+                world_era: 1,
+                built_wonders_mask: 0,
+            };
+            if std::fs::create_dir_all(&gm_dir).is_ok()
+                && let Ok(json) = serde_json::to_string_pretty(&created)
+            {
+                let tmp = gm_dir.join("worldgen_snapshot.json.tmp");
+                if std::fs::write(&tmp, json).is_ok() {
+                    let _ = std::fs::rename(&tmp, &snap_path);
+                }
+            }
+            created
+        };
+
+        // Optional dev/E2E override for previewing built Era V World-Wonders on the horizon.
+        if let Ok(raw_mask) = std::env::var("GUILDMARK_WONDERS_MASK") {
+            let trimmed = raw_mask.trim();
+            let parsed = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .map_or_else(
+                    || trimmed.parse::<u64>().ok(),
+                    |hex| u64::from_str_radix(hex, 16).ok(),
+                );
+            if let Some(mask) = parsed {
+                snap.built_wonders_mask = mask;
+                if mask != 0 && snap.world_era < 5 {
+                    snap.world_era = 5;
+                }
+            }
+        }
+
+        snap
+    }
+}
 
 /// Per-column terrain sample produced by [`ContinentalTerrain::sample_column`].
 #[derive(Clone, Copy, Debug)]
@@ -34,16 +125,19 @@ pub struct ColumnSample {
     pub biome_id: u8,
     /// Full underlying `ReTerraForged` column metadata.
     pub rtf: RtfColumn,
+    /// Guildmark region, progression tier, and landmark surface metadata.
+    pub gm: GuildmarkColumn,
 }
 
 impl ColumnSample {
     #[inline]
     #[must_use]
-    fn from_rtf(rtf: RtfColumn, x: i32, z: i32) -> Self {
+    fn from_gm(gm: GuildmarkColumn, x: i32, z: i32) -> Self {
+        let rtf = gm.rtf;
         let is_ocean = rtf.terrain.is_ocean()
             || (rtf.surface_y < SEA_LEVEL && !rtf.terrain.is_river() && !rtf.terrain.is_lake());
         let is_river = rtf.terrain.is_river() || rtf.terrain.is_lake();
-        let biome_id = choose_vanilla_biome(&rtf, x, z);
+        let biome_id = choose_vanilla_biome(&rtf, gm.region.kind, x, z);
         Self {
             surface_y: rtf.surface_y,
             is_ocean,
@@ -52,6 +146,7 @@ impl ColumnSample {
             moisture: rtf.moisture,
             biome_id,
             rtf,
+            gm,
         }
     }
 }
@@ -66,19 +161,24 @@ pub struct SurfaceBlocks {
     pub surface_depth: u8,
     pub use_strata_rock: bool,
     pub place_snow_layer: bool,
+    /// Optional 1–2 block vertical accent placed directly above `surface_y` (e.g. Wardfire shrine,
+    /// marsh bog lantern/moss carpet stand-in).
+    pub above_first: Option<BlockStateId>,
+    pub above_second: Option<BlockStateId>,
 }
 
-/// Thread-safe (`Send + Sync`) `ReTerraForged` 0.0.36 Overworld terrain generator for `PunyPumpkin`.
+/// Thread-safe (`Send + Sync`) versioned Guildmark + `ReTerraForged` Overworld terrain generator.
 #[derive(Clone)]
 pub struct ContinentalTerrain {
     seed: u64,
-    world: Arc<RtfWorld>,
+    world: Arc<GuildmarkWorld>,
 }
 
 impl std::fmt::Debug for ContinentalTerrain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContinentalTerrain")
             .field("seed", &self.seed)
+            .field("version", &self.world.version())
             .finish_non_exhaustive()
     }
 }
@@ -86,9 +186,14 @@ impl std::fmt::Debug for ContinentalTerrain {
 impl ContinentalTerrain {
     #[must_use]
     pub fn new(seed: u64) -> Self {
+        Self::new_versioned(seed, WorldgenVersion::LATEST)
+    }
+
+    #[must_use]
+    pub fn new_versioned(seed: u64, version: WorldgenVersion) -> Self {
         Self {
             seed,
-            world: Arc::new(RtfWorld::new_titanic_1024(seed as i64)),
+            world: Arc::new(GuildmarkWorld::new(version, seed as i64)),
         }
     }
 
@@ -98,40 +203,53 @@ impl ContinentalTerrain {
     }
 
     #[must_use]
-    pub fn world(&self) -> &RtfWorld {
+    pub fn worldgen_version(&self) -> WorldgenVersion {
+        self.world.version()
+    }
+
+    #[must_use]
+    pub fn world(&self) -> &GuildmarkWorld {
         &self.world
     }
 
-    /// Samples full post-erosion `ReTerraForged` column geology, elevation, and biome at `(x, z)`.
+    #[must_use]
+    pub fn handshake(&self, world_era: u8, built_wonders_mask: u64) -> ContinentalLodHandshake {
+        self.world.handshake(world_era, built_wonders_mask)
+    }
+
+    #[must_use]
+    pub fn nearby_landmarks(&self, x: i32, z: i32) -> NearbyLandmarks {
+        self.world.nearby_landmarks(x, z)
+    }
+
+    /// Samples full post-erosion, post-ring, post-landmark column at `(x, z)`.
     #[must_use]
     pub fn sample_column(&self, x: i32, z: i32) -> ColumnSample {
-        let rtf = self.world.sample_column(x, z);
-        ColumnSample::from_rtf(rtf, x, z)
+        let gm = self.world.sample_column(x, z);
+        ColumnSample::from_gm(gm, x, z)
     }
 
     /// Returns the solid surface block Y at `(x, z)` for structure placement & height queries.
     #[must_use]
     pub fn surface_height(&self, x: i32, z: i32) -> i32 {
-        self.world.sample_column(x, z).surface_y
+        self.world.sample_column(x, z).rtf.surface_y
     }
 
     /// Fills all 256 columns (`local_z * 16 + local_x`) of chunk `(chunk_x, chunk_z)` using
-    /// a single tile cache lookup and thread-local scratch buffer.
+    /// a single tile cache lookup and chunk-level landmark prefilter.
     pub fn fill_chunk_columns(&self, chunk_x: i32, chunk_z: i32, out: &mut Vec<ColumnSample>) {
         let base_x = chunk_x << 4;
         let base_z = chunk_z << 4;
-        let tile = self.world.get_tile(
-            pumpkin_reterraforged::tile::block_to_tile(base_x),
-            pumpkin_reterraforged::tile::block_to_tile(base_z),
-        );
+        let mut raw = Vec::with_capacity(256);
+        self.world.fill_chunk_columns(chunk_x, chunk_z, &mut raw);
         out.clear();
         out.reserve(256);
         for lz in 0..16i32 {
             let wz = base_z + lz;
             for lx in 0..16i32 {
                 let wx = base_x + lx;
-                let rtf = self.world.column_from_tile(&tile, wx, wz);
-                out.push(ColumnSample::from_rtf(rtf, wx, wz));
+                let gm = raw[(lz * 16 + lx) as usize];
+                out.push(ColumnSample::from_gm(gm, wx, wz));
             }
         }
     }
@@ -141,6 +259,13 @@ impl ContinentalTerrain {
     #[must_use]
     pub fn sample_cave_density(&self, x: i32, y: i32, z: i32, surface_y: i32) -> f32 {
         self.world.cave_density(x, y, z, surface_y)
+    }
+
+    /// Resolves underground region (`CAVERN`, `DEEP`, `CRYSTAL`) below `surface_y`.
+    #[inline]
+    #[must_use]
+    pub fn underground_region(&self, x: i32, y: i32, z: i32, surface_y: i32) -> Option<RegionKind> {
+        self.world.underground_region(x, y, z, surface_y)
     }
 
     /// Evaluates `ReTerraForged` `StrataRule` rock block at `(x, y, z)`.
@@ -157,7 +282,9 @@ impl ContinentalTerrain {
         rock_kind_to_state(self.world.rock_at(x, y, z, surface_y, terrain))
     }
 
-    /// Resolves exact surface top/subsurface/underwater blocks from `ReTerraForged` surface rules.
+    /// Resolves exact surface top/subsurface/underwater blocks, Guildmark landmark surfaces,
+    /// and regional ground dressings (`RegionTerrain` Phase A palette, upgradable to custom
+    /// `guildmark:*` persistent registry IDs in Phase C).
     #[expect(clippy::too_many_lines)]
     #[must_use]
     pub fn surface_blocks(&self, col: &ColumnSample, x: i32, z: i32) -> SurfaceBlocks {
@@ -167,6 +294,13 @@ impl ContinentalTerrain {
         let gravel = Block::GRAVEL.default_state.id;
         let clay = Block::CLAY.default_state.id;
         let stone = Block::STONE.default_state.id;
+
+        // 1. Guildmark V2 deterministic landmark surfaces (plazas, roads, Wardfire shrines, plinths).
+        if self.world.version() == WorldgenVersion::V2
+            && let Some(lm_blocks) = landmark_surface_blocks(col, x, z)
+        {
+            return lm_blocks;
+        }
 
         let underwater_id = if col.rtf.terrain.is_deep_ocean() {
             gravel
@@ -183,7 +317,7 @@ impl ContinentalTerrain {
         let place_snow_layer =
             col.rtf.has_snow && col.rtf.snow_layers > 0 && col.surface_y >= SEA_LEVEL;
 
-        match col.rtf.surface {
+        let mut base = match col.rtf.surface {
             SurfaceKind::Grass => SurfaceBlocks {
                 top_id: Block::GRASS_BLOCK.default_state.id,
                 under_id: dirt,
@@ -192,6 +326,8 @@ impl ContinentalTerrain {
                 surface_depth: 4,
                 use_strata_rock: false,
                 place_snow_layer,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::Podzol => SurfaceBlocks {
                 top_id: Block::PODZOL.default_state.id,
@@ -201,6 +337,8 @@ impl ContinentalTerrain {
                 surface_depth: 4,
                 use_strata_rock: false,
                 place_snow_layer,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::Mycelium => SurfaceBlocks {
                 top_id: Block::MYCELIUM.default_state.id,
@@ -210,6 +348,8 @@ impl ContinentalTerrain {
                 surface_depth: 4,
                 use_strata_rock: false,
                 place_snow_layer: false,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::Sand => SurfaceBlocks {
                 top_id: sand,
@@ -219,6 +359,8 @@ impl ContinentalTerrain {
                 surface_depth: 4,
                 use_strata_rock: false,
                 place_snow_layer,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::RedSand => SurfaceBlocks {
                 top_id: Block::RED_SAND.default_state.id,
@@ -228,6 +370,8 @@ impl ContinentalTerrain {
                 surface_depth: 4,
                 use_strata_rock: false,
                 place_snow_layer: false,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::Gravel => SurfaceBlocks {
                 top_id: gravel,
@@ -237,6 +381,8 @@ impl ContinentalTerrain {
                 surface_depth: 3,
                 use_strata_rock: false,
                 place_snow_layer,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::Clay => SurfaceBlocks {
                 top_id: clay,
@@ -246,6 +392,8 @@ impl ContinentalTerrain {
                 surface_depth: 3,
                 use_strata_rock: false,
                 place_snow_layer: false,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::CoarseDirt => SurfaceBlocks {
                 top_id: Block::COARSE_DIRT.default_state.id,
@@ -255,6 +403,8 @@ impl ContinentalTerrain {
                 surface_depth: 4,
                 use_strata_rock: false,
                 place_snow_layer,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::SmoothSandstone => SurfaceBlocks {
                 top_id: Block::SMOOTH_SANDSTONE.default_state.id,
@@ -264,6 +414,8 @@ impl ContinentalTerrain {
                 surface_depth: 4,
                 use_strata_rock: false,
                 place_snow_layer: false,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::SmoothRedSandstone => SurfaceBlocks {
                 top_id: Block::SMOOTH_RED_SANDSTONE.default_state.id,
@@ -273,6 +425,8 @@ impl ContinentalTerrain {
                 surface_depth: 4,
                 use_strata_rock: false,
                 place_snow_layer: false,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::SnowBlock => SurfaceBlocks {
                 top_id: Block::SNOW_BLOCK.default_state.id,
@@ -282,6 +436,8 @@ impl ContinentalTerrain {
                 surface_depth: 3,
                 use_strata_rock: false,
                 place_snow_layer: false,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::Rock(rock) => {
                 let rock_id = rock_kind_to_state(rock);
@@ -293,6 +449,8 @@ impl ContinentalTerrain {
                     surface_depth: 6,
                     use_strata_rock: true,
                     place_snow_layer,
+                    above_first: None,
+                    above_second: None,
                 }
             }
             SurfaceKind::VolcanoMagma => SurfaceBlocks {
@@ -303,6 +461,8 @@ impl ContinentalTerrain {
                 surface_depth: 5,
                 use_strata_rock: false,
                 place_snow_layer: false,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::VolcanoBlackstone => SurfaceBlocks {
                 top_id: Block::BLACKSTONE.default_state.id,
@@ -312,6 +472,8 @@ impl ContinentalTerrain {
                 surface_depth: 5,
                 use_strata_rock: false,
                 place_snow_layer: false,
+                above_first: None,
+                above_second: None,
             },
             SurfaceKind::BadlandsTerracotta => SurfaceBlocks {
                 top_id: Block::TERRACOTTA.default_state.id,
@@ -321,14 +483,228 @@ impl ContinentalTerrain {
                 surface_depth: 12,
                 use_strata_rock: true,
                 place_snow_layer: false,
+                above_first: None,
+                above_second: None,
             },
+        };
+
+        // 2. Guildmark V2 regional ground dressing (MarshGrowth, Ashfall, Rime).
+        if self.world.version() == WorldgenVersion::V2
+            && !col.is_ocean
+            && !col.is_river
+            && col.surface_y >= SEA_LEVEL
+            && let Some(kind) = col.gm.region.kind
+        {
+            apply_regional_ground_dressing(&mut base, kind.feature_hint(), col, x, z);
         }
+
+        base
     }
 
     /// Finds a scenic, safe inland spawn position `(x, surface_y + 1, z)`.
     #[must_use]
     pub fn find_spawn_position(&self) -> (i32, i32, i32) {
         self.world.find_spawn_position()
+    }
+}
+
+#[expect(clippy::too_many_lines)]
+fn landmark_surface_blocks(col: &ColumnSample, x: i32, z: i32) -> Option<SurfaceBlocks> {
+    let stone = Block::STONE.default_state.id;
+    let dirt = Block::DIRT.default_state.id;
+    let h = fast_pos_hash(x, 17, z);
+
+    match col.gm.landmark {
+        LandmarkSurface::None | LandmarkSurface::CapitalTerrace | LandmarkSurface::VillageGreen => {
+            None
+        }
+        LandmarkSurface::CapitalKeepPlinth => {
+            let top = if (x + z).trailing_zeros() >= 2 {
+                Block::CHISELED_STONE_BRICKS.default_state.id
+            } else if h.trailing_zeros() >= 3 {
+                Block::MOSSY_STONE_BRICKS.default_state.id
+            } else {
+                Block::STONE_BRICKS.default_state.id
+            };
+            Some(SurfaceBlocks {
+                top_id: top,
+                under_id: Block::STONE_BRICKS.default_state.id,
+                deep_id: stone,
+                underwater_id: Block::COBBLESTONE.default_state.id,
+                surface_depth: 4,
+                use_strata_rock: false,
+                place_snow_layer: false,
+                above_first: None,
+                above_second: None,
+            })
+        }
+        LandmarkSurface::CapitalPlaza => {
+            let top = match h & 7 {
+                0 => Block::CRACKED_STONE_BRICKS.default_state.id,
+                1 | 2 => Block::POLISHED_ANDESITE.default_state.id,
+                _ => Block::STONE_BRICKS.default_state.id,
+            };
+            Some(SurfaceBlocks {
+                top_id: top,
+                under_id: Block::COBBLESTONE.default_state.id,
+                deep_id: stone,
+                underwater_id: Block::COBBLESTONE.default_state.id,
+                surface_depth: 3,
+                use_strata_rock: false,
+                place_snow_layer: false,
+                above_first: None,
+                above_second: None,
+            })
+        }
+        LandmarkSurface::CapitalWallFootprint => {
+            let top = if h.trailing_zeros() >= 2 {
+                Block::MOSSY_STONE_BRICKS.default_state.id
+            } else {
+                Block::DEEPSLATE_BRICKS.default_state.id
+            };
+            Some(SurfaceBlocks {
+                top_id: top,
+                under_id: Block::COBBLED_DEEPSLATE.default_state.id,
+                deep_id: stone,
+                underwater_id: Block::COBBLED_DEEPSLATE.default_state.id,
+                surface_depth: 4,
+                use_strata_rock: false,
+                place_snow_layer: false,
+                above_first: None,
+                above_second: None,
+            })
+        }
+        LandmarkSurface::CapitalHarbourQuay => {
+            let top = if ((x ^ z) & 2) == 0 {
+                Block::SPRUCE_PLANKS.default_state.id
+            } else {
+                Block::POLISHED_ANDESITE.default_state.id
+            };
+            Some(SurfaceBlocks {
+                top_id: top,
+                under_id: Block::COBBLESTONE.default_state.id,
+                deep_id: stone,
+                underwater_id: Block::COBBLESTONE.default_state.id,
+                surface_depth: 3,
+                use_strata_rock: false,
+                place_snow_layer: false,
+                above_first: None,
+                above_second: None,
+            })
+        }
+        LandmarkSurface::RoadSurface => {
+            let top = match h % 10 {
+                0 | 1 => Block::COBBLESTONE.default_state.id,
+                2 | 3 => Block::GRAVEL.default_state.id,
+                4 | 5 => Block::COARSE_DIRT.default_state.id,
+                _ => Block::DIRT_PATH.default_state.id,
+            };
+            Some(SurfaceBlocks {
+                top_id: top,
+                under_id: dirt,
+                deep_id: stone,
+                underwater_id: Block::COBBLESTONE.default_state.id,
+                surface_depth: 3,
+                use_strata_rock: false,
+                place_snow_layer: false,
+                above_first: None,
+                above_second: None,
+            })
+        }
+        LandmarkSurface::WardfireDais { center_x, center_z } => {
+            let dx = (x - center_x).abs();
+            let dz = (z - center_z).abs();
+            let top = if dx <= 1 && dz <= 1 {
+                Block::GILDED_BLACKSTONE.default_state.id
+            } else if dx + dz <= 4 {
+                Block::POLISHED_DEEPSLATE.default_state.id
+            } else {
+                Block::STONE_BRICKS.default_state.id
+            };
+            let (above_first, above_second) = if dx == 0 && dz == 0 {
+                (
+                    Some(Block::CHISELED_DEEPSLATE.default_state.id),
+                    Some(Block::SOUL_CAMPFIRE.default_state.id),
+                )
+            } else if dx == 3 && dz == 3 {
+                (
+                    Some(Block::DEEPSLATE_BRICK_WALL.default_state.id),
+                    Some(Block::LANTERN.default_state.id),
+                )
+            } else {
+                (None, None)
+            };
+            Some(SurfaceBlocks {
+                top_id: top,
+                under_id: Block::COBBLED_DEEPSLATE.default_state.id,
+                deep_id: stone,
+                underwater_id: Block::COBBLED_DEEPSLATE.default_state.id,
+                surface_depth: 4,
+                use_strata_rock: false,
+                place_snow_layer: false,
+                above_first,
+                above_second,
+            })
+        }
+        LandmarkSurface::WonderPlinth { .. } => {
+            let top = if (x + z).trailing_zeros() >= 2 {
+                Block::QUARTZ_BRICKS.default_state.id
+            } else {
+                Block::CALCITE.default_state.id
+            };
+            Some(SurfaceBlocks {
+                top_id: top,
+                under_id: Block::SMOOTH_QUARTZ.default_state.id,
+                deep_id: stone,
+                underwater_id: Block::CALCITE.default_state.id,
+                surface_depth: 4,
+                use_strata_rock: false,
+                place_snow_layer: false,
+                above_first: None,
+                above_second: None,
+            })
+        }
+    }
+}
+
+fn apply_regional_ground_dressing(
+    base: &mut SurfaceBlocks,
+    hint: RegionalFeatureHint,
+    col: &ColumnSample,
+    x: i32,
+    z: i32,
+) {
+    let h = fast_pos_hash(x, 31, z);
+    match hint {
+        RegionalFeatureHint::MarshGrowth => {
+            if col.surface_y <= SEA_LEVEL + 6 {
+                if h.trailing_zeros() >= 2 {
+                    base.top_id = Block::MUD.default_state.id;
+                    base.under_id = Block::MUD.default_state.id;
+                } else if (h & 31) == 1 {
+                    // Stand-in for guildmark:bog_rot carpet
+                    base.above_first = Some(Block::MOSS_CARPET.default_state.id);
+                } else if (h & 255) == 7 {
+                    // Stand-in for glowing guildmark:bog_lantern
+                    base.above_first = Some(Block::OCHRE_FROGLIGHT.default_state.id);
+                }
+            }
+        }
+        RegionalFeatureHint::Ashfall => {
+            if h.trailing_zeros() >= 3 {
+                base.top_id = Block::TUFF.default_state.id;
+            } else if (h & 63) == 3 && col.surface_y > SEA_LEVEL + 16 {
+                // Stand-in for guildmark:ember_vent
+                base.top_id = Block::MAGMA_BLOCK.default_state.id;
+            }
+        }
+        RegionalFeatureHint::Rime => {
+            if col.rtf.gradient > 0.45 && col.surface_y > 160 && h.trailing_zeros() >= 3 {
+                // Stand-in for guildmark:hoarfrost / frozen rime ribs
+                base.top_id = Block::PACKED_ICE.default_state.id;
+            }
+        }
+        RegionalFeatureHint::None | RegionalFeatureHint::CrystalGrowth => {}
     }
 }
 
@@ -362,7 +738,11 @@ const fn rock_kind_to_state(rock: RockKind) -> BlockStateId {
 }
 
 #[expect(clippy::too_many_lines)]
-fn choose_vanilla_biome(col: &RtfColumn, x: i32, z: i32) -> u8 {
+fn choose_vanilla_biome(col: &RtfColumn, region: Option<RegionKind>, x: i32, z: i32) -> u8 {
+    if region == Some(RegionKind::Mushroom) {
+        return Biome::MUSHROOM_FIELDS.id;
+    }
+
     let temp = col.temperature;
     let moist = col.moisture;
     let y = col.surface_y;
@@ -559,5 +939,11 @@ mod tests {
         );
         let spawn_col = terrain.sample_column(sx, sz);
         assert_eq!(spawn_col.surface_y + 1, sy);
+    }
+
+    #[test]
+    fn v1_worldgen_stays_bit_for_bit_frozen() {
+        let terrain = ContinentalTerrain::new_versioned(12_345_678, WorldgenVersion::V1);
+        assert_eq!(terrain.sample_column(-48, -48).surface_y, 82);
     }
 }

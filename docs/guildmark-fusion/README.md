@@ -31,7 +31,7 @@ Pick the document that matches your task before reading code or writing plans:
 | **PunyPumpkin** (Canonical Docs Host & Server) | `/home/ransom/.t3/worktrees/Pumpkin/t3-2eef95f6-812ba19077fe7fda` *(or user's Pumpkin checkout)* | `fork` (`https://github.com/Vaspyyy/Pumpkin.git`) — **NEVER `origin`** | `t3/comprehensive-profiler-overhaul` | MC 26.3 server runtime, `Pump` v2 chunks, Starlight, Alternate Current, sidecar hosting, server integration of `guildmark-server` & terrain engine |
 | **PunyHorizon** (Client & Launcher) | `/home/ransom/Projekte/horizon` | `fork` (`https://github.com/Vaspyyy/horizon-fork.git`) — **NEVER `origin`** | `feat/punypumpkin-continental-lod` | Vulkan MC 26.3 client (`horizon-game`), 256-512 chunk far-LODs, `horizon-friends` Co-Op tunnel, forked `guildmark-launcher` (`gpui-fast`), client integration of `guildmark-client` & `guildmark-assets` |
 | **Guildmark** (Frozen Oracle & Asset Source) | `/home/ransom/Projekte/Guildmark` | `origin` (`https://github.com/Vaspyyy/Guildmark.git`) | `main` | Frozen 342k LOC Kotlin/NeoForge 26.3 gameplay/balance oracle + authoritative 241 MB raw assets (`src/main/resources/{assets,data}/guildmark/`) |
-| **Guildmark Rust Workspace** *(created in Phase A/C)* | Canonical shared Rust repo (e.g. `Vaspyyy/guildmark-rust` or dedicated workspace root pinned by Git `rev`) | User's GitHub remote | `main` | Canonical source for `guildmark-protocol`, `guildmark-world`, `guildmark-assets`, `guildmark-server`, `guildmark-client` (and canonical `pumpkin-reterraforged` once migrated from manual vendoring) |
+| **Guildmark Rust Workspace** *(Canonical Shared Crates)* | `/home/ransom/Projekte/guildmark-rust` | `origin` (`https://github.com/Vaspyyy/guildmark-rust.git`) | `main` | Canonical Git-pinned source for `pumpkin-reterraforged`, `guildmark-world`, and upcoming `guildmark-protocol`, `guildmark-assets`, `guildmark-server`, `guildmark-client` |
 
 ---
 
@@ -55,7 +55,7 @@ Every agent working in any repository must enforce these seven contracts:
 |---|---|---|
 | **Baseline** | Pure-Rust ReTerraForged 0.0.36 (1,024-tall Overworld) live in PunyPumpkin + PunyHorizon 256-chunk Vulkan LODs (`continental_lod` v2) | **Complete** |
 | **Docs & Spec** | Canonical `docs/guildmark-fusion/` + `MANIFEST.json` + automated sync script + `AGENTS.md` across all 3 repos | **Complete** |
-| **Phase A** | Canonical Git-pinned terrain workspace, `WorldgenVersion` pinning, 14 `RegionKind`s, Progression Rings, Landmark flattening, `continental_lod` v3 silhouettes, regional terrain features | **Next** |
-| **Phase B** | Forked `guildmark-launcher` (`gpui-fast`), dark-iron/gold reskin, bloat strip, sidecar PunyPumpkin supervisor, `<1.5s` Warm TTI, 1-click `horizon-friends` Co-Op | Planned |
+| **Phase A** | Canonical Git-pinned `Vaspyyy/guildmark-rust`, `WorldgenVersion` V1/V2 pinning, 14 `RegionKind`s, Progression Rings, Capital/Village/Road/Wardfire/Wonder flattening, `continental_lod` v3 silhouettes, regional terrain features | **Complete** |
+| **Phase B** | Forked `guildmark-launcher` (`gpui-fast`), dark-iron/gold reskin, bloat strip, sidecar PunyPumpkin supervisor, `<1.5s` Warm TTI, 1-click `horizon-friends` Co-Op | **Next** |
 | **Phase C** | `guildmark-protocol`, persistent `registry_id_map`, zero-conversion `guildmark-assets`, `chronicle.sqlite` migrations & recovery, core client HUD/Map/Audio | Planned |
 | **Phase D1–D6** | Iterative ports of all 53 Kotlin packages (Combat -> Contracts -> Living World -> Capitals/Story -> Ships/Abyss -> 5-Era Living Empire) | Planned |

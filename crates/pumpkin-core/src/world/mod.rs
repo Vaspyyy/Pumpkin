@@ -4632,18 +4632,17 @@ impl World {
             ))
             .await;
 
-        // Notify Horizon (and any continental-LOD-aware client) of the Overworld's
-        // Titanic Continental seed so unvisited far-LOD terrain renders 1:1 out to 256+ chunks.
-        // Vanilla clients silently ignore unknown play custom_payload channels.
+        // Notify PunyHorizon (and any Guildmark continental-LOD-aware client) of the Overworld's
+        // versioned worldgen profile, seed, vertical bounds, era, and built Era V wonders so
+        // unvisited far-LOD terrain and landmark silhouettes render 1:1 out to 256+ chunks.
         if self.dimension == Dimension::OVERWORLD && !self.is_flat() {
-            let mut payload = [0u8; 17];
-            payload[0] = 2; // v2: shared pure-Rust ReTerraForged 0.0.36 Titanic 1,024-tall engine
-            payload[1..9].copy_from_slice(&self.level.seed.0.to_le_bytes());
-            payload[9..13].copy_from_slice(&self.dimension.min_y.to_le_bytes());
-            payload[13..17].copy_from_slice(&self.dimension.height.to_le_bytes());
+            let handshake = self
+                .level
+                .continental_lod_handshake(self.dimension.min_y, self.dimension.height);
+            let payload = handshake.encode_v3();
             client
                 .send_packet(&pumpkin_protocol::java::client::play::CCustomPayload::new(
-                    "punypumpkin:continental_lod",
+                    guildmark_world::CONTINENTAL_LOD_CHANNEL,
                     &payload,
                 ))
                 .await;

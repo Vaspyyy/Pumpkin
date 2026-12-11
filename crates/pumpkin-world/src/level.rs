@@ -11,7 +11,9 @@ use crate::{
         },
         palette::has_random_ticking_fluid,
     },
-    generation::get_world_gen_with_all_settings,
+    generation::{
+        continental::WorldgenSnapshot, get_world_gen_with_version,
+    },
     tick::{OrderedTick, ScheduledTick, TickPriority, order},
     world::WorldPortalExt,
 };
@@ -91,6 +93,8 @@ pub struct Level {
     entity_saver: Arc<EntitySaver>,
 
     pub world_gen: ArcSwap<WorldGenerator>,
+    /// Immutable per-Chronicle worldgen version, era, and built Era V wonders snapshot.
+    pub guildmark_snapshot: WorldgenSnapshot,
 
     /// Handles runtime lighting updates
     pub light_engine: DynamicLightEngine,
@@ -197,6 +201,19 @@ impl Level {
         let entities_folder = dim_folder.join("entities");
         let poi_folder = dim_folder.join("poi");
 
+        // Resolve or pin immutable WorldgenVersion BEFORE creating `region_folder` so legacy
+        // worlds with existing chunks stay on V1 while new Chronicles pin V2 (`LATEST`).
+        let guildmark_snapshot = if dimension == Dimension::OVERWORLD {
+            WorldgenSnapshot::load_or_create(&root_folder, &region_folder, seed)
+        } else {
+            WorldgenSnapshot {
+                worldgen_version: guildmark_world::WorldgenVersion::LATEST.as_u32(),
+                seed,
+                world_era: 1,
+                built_wonders_mask: 0,
+            }
+        };
+
         let _ = std::fs::create_dir_all(&region_folder);
         let _ = std::fs::create_dir_all(&entities_folder);
         let _ = std::fs::create_dir_all(&poi_folder);
@@ -244,7 +261,7 @@ impl Level {
         let dim_min_y = dimension.min_y;
         let dim_height = dimension.height;
         let seed = Seed(seed as u64);
-        let world_gen: Arc<WorldGenerator> = Arc::from(get_world_gen_with_all_settings(
+        let world_gen: Arc<WorldGenerator> = Arc::from(get_world_gen_with_version(
             seed,
             dimension,
             is_flat,
@@ -253,7 +270,48 @@ impl Level {
             generator_settings_name.as_deref(),
             biome_source.as_ref(),
             structure_overrides.as_deref(),
+            guildmark_snapshot.version(),
         ));
+        if let WorldGenerator::Noise(noise_gen) = world_gen.as_ref()
+            && let Some(continental) = &noise_gen.continental
+        {
+            let (sx, sy, sz) = continental.find_spawn_position();
+            let spawn_col = continental.sample_column(sx, sz);
+            let near = continental.nearby_landmarks(sx, sz);
+            info!(
+                "Guildmark Worldgen V{} ready (seed={}, era={}, wonders=0x{:x}, spawn=({},{},{}), region={:?}, tier={:?})",
+                guildmark_snapshot.worldgen_version,
+                seed.0 as i64,
+                guildmark_snapshot.world_era,
+                guildmark_snapshot.built_wonders_mask,
+                sx,
+                sy,
+                sz,
+                spawn_col.gm.region.kind,
+                spawn_col.gm.region.tier,
+            );
+            if let Some(c) = near.nearest_capital {
+                info!(
+                    "  Nearest Capital: ({}, {}, {}) keep_y={} harbour={:?}",
+                    c.x, c.base_y, c.z, c.keep_y, c.harbour
+                );
+            }
+            if let Some(v) = near.nearest_village {
+                info!(
+                    "  Nearest Village: ({}, {}, {}) starter={}",
+                    v.x, v.base_y, v.z, v.is_starter
+                );
+            }
+            if let Some(wf) = near.nearest_wardfire {
+                info!("  Nearest Wardfire: ({}, {}, {})", wf.x, wf.base_y, wf.z);
+            }
+            if let Some(w) = near.nearest_wonder {
+                info!(
+                    "  Nearest Era V Wonder #{}: ({}, {}, {})",
+                    w.wonder_id, w.x, w.base_y, w.z
+                );
+            }
+        }
         if let Some(cache) = world_gen.global_structure_cache() {
             cache.ensure_strongholds_generated();
         }
@@ -310,6 +368,7 @@ impl Level {
             seed,
             world_portal: ArcSwap::new(Arc::new(None)),
             world_gen: ArcSwap::new(world_gen),
+            guildmark_snapshot,
             level_folder,
             lighting_config: level_config.lighting,
             light_engine: DynamicLightEngine::new(dim_min_y, dim_min_y + dim_height),
@@ -359,6 +418,23 @@ impl Level {
     #[must_use]
     pub fn world_gen(&self) -> Arc<WorldGenerator> {
         self.world_gen.load_full()
+    }
+
+    /// Builds the canonical `punypumpkin:continental_lod` v3 handshake for this level.
+    #[must_use]
+    pub const fn continental_lod_handshake(
+        &self,
+        min_y: i32,
+        height: i32,
+    ) -> guildmark_world::ContinentalLodHandshake {
+        guildmark_world::ContinentalLodHandshake::new(
+            self.guildmark_snapshot.version(),
+            self.seed.0,
+            min_y,
+            height,
+            self.guildmark_snapshot.world_era,
+            self.guildmark_snapshot.built_wonders_mask,
+        )
     }
 
     pub fn spawn_entity_generation(self: &Arc<Self>, pos: Vector2<i32>) {

@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "doc_version": "1.0.0",
+  "doc_version": "1.1.0",
   "canonical_repo": "Vaspyyy/Pumpkin",
-  "updated_utc": "2026-12-11T18:35:48Z",
-  "bundle_sha256": "9fc5f7e7666a298aee7fe1cfcd6dc05e2f233b220c2b0a35bbe6d8ba3484de9b",
+  "updated_utc": "2026-12-11T19:07:40Z",
+  "bundle_sha256": "dadffe0f93f8ab6891356aed5b50b5bca43dbed72b6a00e3b409f37f46eff8a3",
   "files": {
     "00-VISION-AND-BOUNDARIES.md": {
       "sha256": "2d67b6f934712b3baf632f952ce07aa93ca89b36179898ca38bc245f3197dcae",
@@ -41,8 +41,8 @@
       "lines": 132
     },
     "README.md": {
-      "sha256": "0e3cd6be95101332e4f84d81adb794c0241bf8c89edf633ebc171f76093e4df4",
-      "bytes": 7520,
+      "sha256": "eb2be82b717e7e89f91fda6efa5801eb44f3f21c6be14db1a9bd8b4cdf8aa654",
+      "bytes": 7512,
       "lines": 61
     }
   }

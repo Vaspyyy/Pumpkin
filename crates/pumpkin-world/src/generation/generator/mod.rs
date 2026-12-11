@@ -251,6 +251,25 @@ impl VanillaGenerator {
         biome_source: Option<&crate::world_info::BiomeSource>,
         structure_overrides: Option<&[String]>,
     ) -> Self {
+        Self::new_with_version(
+            seed,
+            dimension,
+            settings_name,
+            biome_source,
+            structure_overrides,
+            guildmark_world::WorldgenVersion::LATEST,
+        )
+    }
+
+    #[must_use]
+    pub fn new_with_version(
+        seed: Seed,
+        dimension: Dimension,
+        settings_name: Option<&str>,
+        biome_source: Option<&crate::world_info::BiomeSource>,
+        structure_overrides: Option<&[String]>,
+        worldgen_version: guildmark_world::WorldgenVersion,
+    ) -> Self {
         let settings = settings_name
             .and_then(NoiseSettings::from_name)
             .unwrap_or_else(|| NoiseSettings::from_dimension(&dimension));
@@ -331,7 +350,12 @@ impl VanillaGenerator {
                 biome_supplier,
                 crate::biome::ActiveBiomeSupplier::MultiNoise(_)
             ))
-        .then(|| crate::generation::continental::ContinentalTerrain::new(seed.0));
+        .then(|| {
+            crate::generation::continental::ContinentalTerrain::new_versioned(
+                seed.0,
+                worldgen_version,
+            )
+        });
 
         Self {
             random_config,
