@@ -1486,6 +1486,9 @@ impl JavaClient {
                             _ => {}
                         }
                     }
+                } else if channel_str == guildmark_protocol::CHANNEL_COMBAT {
+                    let world = player.world();
+                    world.handle_guildmark_combat_c2s(player, payload.data);
                 } else if channel_str == guildmark_protocol::CHANNEL_HELLO {
                     if let Ok(client_hello) = guildmark_protocol::HelloPayload::decode(payload.data)
                         && client_hello.protocol_version != guildmark_protocol::PROTOCOL_VERSION

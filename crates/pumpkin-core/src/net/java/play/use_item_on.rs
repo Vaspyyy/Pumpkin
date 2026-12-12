@@ -110,6 +110,12 @@ impl JavaClient {
             EquipmentSlot::OFF_HAND
         };
 
+        // Guildmark Fusion Slice D1: right-clicking a Wardfire shrine kindles or rests at it.
+        if matches!(hand, Hand::Right) && world.try_interact_wardfire_block(player, &position) {
+            player.swing_hand(hand, true);
+            return Ok(());
+        }
+
         let slot_index = if matches!(hand, Hand::Right) {
             inventory.get_selected_slot() as usize
         } else {

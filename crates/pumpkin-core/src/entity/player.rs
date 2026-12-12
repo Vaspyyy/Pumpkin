@@ -1790,6 +1790,15 @@ impl Player {
             damage *= 1.5;
         }
 
+        // Guildmark Fusion Slice D1: weapon-class multipliers, stance wear, focus gain & Riposte/Backstab.
+        let held_key = (!item_stack.is_empty()).then_some(item_stack.item.registry_key);
+        damage = f64::from(world.guildmark_enhance_player_attack(
+            self,
+            victim.as_ref(),
+            damage as f32,
+            held_key,
+        ));
+
         let old_movement = victim_entity.velocity.load();
         let damage_type = if is_mace_smash {
             DamageType::MACE_SMASH

@@ -69,10 +69,10 @@ flowchart LR
 
 Every one of the **53 top-level packages** in `/home/ransom/Projekte/Guildmark/src/main/kotlin/io/github/vaspyyy/guildmark/` is explicitly mapped to a slice below so nothing gets orphaned:
 
-### Slice D1 — Core Action Combat, Wardfires, Flasks & First-Person Animations
+### Slice D1 — Core Action Combat, Wardfires, Flasks & First-Person Animations *(Complete — `v1.4.0`)*
 - **Kotlin Packages (`8`):** `combat`, `death`, `wardfire`, `magic`, `item`, `block`, `progression`, `advance` *(+ `registry`, `network`, `client` combat/HUD subsets)*.
 - **Deliverables:** Melee combo/heavy attacks, directional parry & posture/poise breaks, stamina economy, spell casting, Wardfire placement/lighting/resting/fast-travel, refilling Flasks, death recovery rules, custom weapons/armor/items, `first_person/` & `player/` animation clips, RPG HUD bars.
-- **DoD:** Solo & 2-player Co-Op combat E2E passes (server-authoritative parry/stamina/damage, Wardfire lit world-wide, personal respawn & Flask refill).
+- **DoD:** Solo & 2-player Co-Op combat E2E passes (server-authoritative parry/stamina/damage, Wardfire lit world-wide, personal respawn & Flask refill). *(Verified via 7-stage live Vulkan Solo + 2-Player Co-Op E2E, `V0002__slice_d1` SQLite migration + pre-migration backup tests, and `1.35s` Warm / `2.29s` Cold / `1.81s` New Chronicle TTI benchmarks.)*
 
 ### Slice D2 — Guild Contracts, Ranks, Exploration, Relics & Watercolour World Map
 - **Kotlin Packages (`8`):** `guild`, `quest`, `atlas`, `region`, `loot`, `tales`, `lamps`, `ambience`.

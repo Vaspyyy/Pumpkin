@@ -28,6 +28,7 @@ mod entity_index;
 pub(crate) use entity_index::EntityIndex;
 pub mod cat_spawner;
 pub mod entity_islands;
+pub mod guildmark_combat;
 pub mod explosion;
 pub mod game_event;
 pub mod generation_cache;
@@ -2094,7 +2095,9 @@ impl World {
                     }
                 });
             }
-        }
+            // Authoritative Guildmark Slice D1 20 Hz combat, Warden's Flask, stance & Death Purse tick.
+            self.tick_guildmark_combat(&players);
+        };
         let player_elapsed = t_players.elapsed();
 
         let entities_to_tick = self.entities.load();
@@ -2142,6 +2145,21 @@ impl World {
                 {
                     return None;
                 }
+            }
+            // Guildmark Slice D1: staggered / parried mobs freeze open for Ripostes,
+            // while still ticking down vanilla hurt invulnerability frames so follow-up
+            // Ripostes deal full damage.
+            if self
+                .guildmark_server
+                .as_ref()
+                .is_some_and(|gm| gm.is_entity_staggered(entity.get_entity().entity_id))
+            {
+                if let Some(living) = entity.get_living_entity()
+                    && living.hurt_cooldown.load(Ordering::Relaxed) > 0
+                {
+                    living.hurt_cooldown.fetch_sub(1, Ordering::Relaxed);
+                }
+                return None;
             }
             Some(entity_chunk)
         };
@@ -4760,7 +4778,7 @@ impl World {
                     .guildmark_assets
                     .as_ref()
                     .map_or(0, |a| a.fingerprint().digest);
-                let hello_bytes = gm_srv.build_hello("8a848862b5e8", assets_fp).encode();
+                let hello_bytes = gm_srv.build_hello("cbb162fb542c", assets_fp).encode();
                 client
                     .send_packet(&pumpkin_protocol::java::client::play::CCustomPayload::new(
                         guildmark_protocol::CHANNEL_HELLO,
@@ -5037,6 +5055,9 @@ impl World {
                 }
                 None => {}
             }
+            // Ensure starter Wardfire shrine near Overworld spawn & send initial Slice D1 Vitals/Purse.
+            player.world().ensure_starter_wardfire(position);
+            self.init_guildmark_player_combat(player);
         }
 
         // Vanilla pairs after the teleport; range, watched section and chunk readiness need the spawn position.
@@ -5755,6 +5776,7 @@ impl World {
 
         // Send teleport packet after at least the center chunk was delivered
         player.request_teleport(position, yaw, pitch);
+        target_world.guildmark_on_player_respawn(player);
 
         target_world.refresh_java_player_for_bedrock(player).await;
     }

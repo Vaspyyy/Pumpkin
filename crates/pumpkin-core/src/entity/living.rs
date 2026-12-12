@@ -3013,6 +3013,11 @@ impl LivingEntity {
             let killer = cause.or(source);
 
             self.update_death_stats(&*dyn_self, kill_credit.as_deref());
+            world.guildmark_on_living_death(
+                &*dyn_self,
+                damage_type,
+                killer.or(kill_credit.as_deref()),
+            );
 
             self.make_voice_sound(&*dyn_self, self.death_sound(&*dyn_self));
             let perished = killer
@@ -4413,6 +4418,25 @@ impl LivingEntity {
                 .has_tag(&tag::EntityType::MINECRAFT_FREEZE_HURTS_EXTRA_TYPES)
         {
             amount *= 5.0;
+        }
+
+        // Guildmark Fusion Slice D1: dodge i-frames, timed parry, shield stamina / guard-break, and poise.
+        if let Some(player) = caller.get_player() {
+            match world.guildmark_intercept_player_damage(
+                player,
+                amount,
+                damage_type,
+                source,
+                cause,
+            ) {
+                crate::world::guildmark_combat::GuildmarkDamageIntercept::Cancel => {
+                    return false;
+                }
+                crate::world::guildmark_combat::GuildmarkDamageIntercept::ReplaceDamage(d) => {
+                    amount = d;
+                }
+                crate::world::guildmark_combat::GuildmarkDamageIntercept::Continue => {}
+            }
         }
 
         // Check for item blocking (`LivingEntity.applyItemBlocking`) before armor/magic/cooldown
