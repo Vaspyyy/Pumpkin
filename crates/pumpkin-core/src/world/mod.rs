@@ -29,6 +29,7 @@ pub(crate) use entity_index::EntityIndex;
 pub mod cat_spawner;
 pub mod entity_islands;
 pub mod guildmark_combat;
+pub mod guildmark_rpg;
 pub mod explosion;
 pub mod game_event;
 pub mod generation_cache;
@@ -378,6 +379,8 @@ pub struct World {
     pub guildmark_server: Option<Arc<guildmark_server::GuildmarkServer>>,
     /// Zero-conversion indexed Guildmark `data/guildmark/` & `assets/guildmark/` corpus handle.
     pub guildmark_assets: Option<Arc<guildmark_assets::GuildmarkAssets>>,
+    /// Transient runtime bridge state for Guildmark Slices D2–D6 (villages, bosses, ships, LOD sync).
+    pub guildmark_rpg: guildmark_rpg::GuildmarkRpgRuntime,
 }
 
 #[derive(Clone, Copy)]
@@ -538,6 +541,7 @@ impl World {
             .await
     }
 
+    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn load(
         level: Arc<Level>,
@@ -595,6 +599,10 @@ impl World {
         let scoreboard_has_teams = scoreboard.has_teams_flag();
         let (guildmark_server, guildmark_assets) =
             Self::init_guildmark_runtime(&level, &dimension);
+        let guildmark_rpg = guildmark_rpg::GuildmarkRpgRuntime::default();
+        if let Some(ref gm_srv) = guildmark_server {
+            guildmark_rpg.init_from_server(gm_srv, level.guildmark_snapshot.seed);
+        }
 
         Self {
             uuid: Uuid::new_v4(),
@@ -652,6 +660,7 @@ impl World {
             entity_tracker: entity_tracker::EntityTracker::new(),
             guildmark_server,
             guildmark_assets,
+            guildmark_rpg,
         }
     }
 
@@ -2097,6 +2106,8 @@ impl World {
             }
             // Authoritative Guildmark Slice D1 20 Hz combat, Warden's Flask, stance & Death Purse tick.
             self.tick_guildmark_combat(&players);
+            // Authoritative Guildmark Slices D2–D6 20 Hz living world, boss, multi-crew ship & map tick.
+            self.tick_guildmark_rpg(&players);
         };
         let player_elapsed = t_players.elapsed();
 
@@ -4761,9 +4772,7 @@ impl World {
         // versioned worldgen profile, seed, vertical bounds, era, and built Era V wonders so
         // unvisited far-LOD terrain and landmark silhouettes render 1:1 out to 256+ chunks.
         if self.dimension == Dimension::OVERWORLD && !self.is_flat() {
-            let handshake = self
-                .level
-                .continental_lod_handshake(self.dimension.min_y, self.dimension.height);
+            let handshake = self.live_continental_lod_handshake();
             let payload = handshake.encode_v3();
             client
                 .send_packet(&pumpkin_protocol::java::client::play::CCustomPayload::new(
@@ -4778,7 +4787,7 @@ impl World {
                     .guildmark_assets
                     .as_ref()
                     .map_or(0, |a| a.fingerprint().digest);
-                let hello_bytes = gm_srv.build_hello("cbb162fb542c", assets_fp).encode();
+                let hello_bytes = gm_srv.build_hello("e2b434c0c271", assets_fp).encode();
                 client
                     .send_packet(&pumpkin_protocol::java::client::play::CCustomPayload::new(
                         guildmark_protocol::CHANNEL_HELLO,
@@ -5058,6 +5067,8 @@ impl World {
             // Ensure starter Wardfire shrine near Overworld spawn & send initial Slice D1 Vitals/Purse.
             player.world().ensure_starter_wardfire(position);
             self.init_guildmark_player_combat(player);
+            // Send complete Slices D2–D6 initial sync (Ledger, Shared Map, Village, Story, Sea, Empire).
+            self.send_guildmark_d2_d6_initial_sync(player, position);
         }
 
         // Vanilla pairs after the teleport; range, watched section and chunk readiness need the spawn position.
@@ -6447,6 +6458,7 @@ impl World {
             if let Some(ref gm_srv) = self.guildmark_server {
                 gm_srv.on_player_leave(&uuid.to_string());
             }
+            self.guildmark_rpg.last_fog_cell.remove(&uuid);
             let entity_id = player.entity_id();
 
             let bedrock_remove_player = CPlayerList {

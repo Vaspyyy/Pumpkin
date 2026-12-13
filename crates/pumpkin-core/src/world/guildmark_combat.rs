@@ -297,6 +297,12 @@ impl World {
                             Some(player.as_ref()),
                             Some(player.as_ref()),
                         );
+                        let _ = self.guildmark_route_boss_damage(
+                            player,
+                            target_id,
+                            hit.final_damage,
+                            hit.final_damage * 0.85,
+                        );
                     }
                 }
             }
@@ -436,6 +442,20 @@ impl World {
                 "Guildmark: Wardfire kindled world-wide at ({}, {}, {}) by {}",
                 pos.0.x, pos.0.y, pos.0.z, player.gameprofile.name
             );
+            let current_day = (self.get_world_age() / 24_000).max(1);
+            if let Some(comp_pkt) = gm_srv.with_story_mut(|s| {
+                s.record_companion_deed(
+                    &uuid_str,
+                    guildmark_server::d4_story::CompanionDeed::Kindle,
+                    current_day,
+                )
+            }) {
+                self.send_guildmark_channel(
+                    player,
+                    guildmark_protocol::CHANNEL_STORY,
+                    &comp_pkt.encode(),
+                );
+            }
         }
 
         if outcome.heal_full {
@@ -690,13 +710,20 @@ impl World {
         let Some(ref gm_srv) = self.guildmark_server else {
             return base_damage;
         };
+        let uuid_str = player.gameprofile.id.to_string();
+        // Co-Op Party friendly-fire protection (`PARTY_BUFF_FRIENDLY_FIRE_GUARD`).
+        if let Some(victim_player) = victim.get_player() {
+            let victim_uuid = victim_player.gameprofile.id.to_string();
+            if gm_srv.with_story(|s| s.are_party_mates(&uuid_str, &victim_uuid)) {
+                return 0.0;
+            }
+        }
         let Some(target_living) = victim.get_living_entity() else {
             return base_damage;
         };
         let wc = held_item_key
             .and_then(WeaponClass::from_item_key)
             .unwrap_or(WeaponClass::StraightSword);
-        let uuid_str = player.gameprofile.id.to_string();
         let apos = player.position();
         let tpos = victim.get_entity().pos.load();
         let tmax_hp = target_living.get_attribute_value(&Attributes::MAX_HEALTH) as f32;
@@ -731,6 +758,12 @@ impl World {
         for cue in hit.sfx_cues {
             self.send_guildmark_cue(player, cue, 0.85);
         }
+        let _ = self.guildmark_route_boss_damage(
+            player,
+            victim.get_entity().entity_id,
+            hit.final_damage,
+            hit.final_damage * 0.75,
+        );
         hit.final_damage
     }
 
@@ -784,6 +817,10 @@ impl World {
             if let Some((_, vitals)) = gm_srv.award_guild_marks(&uuid_str, reward) {
                 self.send_guildmark_combat(killer_player, &vitals);
             }
+            self.guildmark_rpg_on_hostile_death(dead_entity, killer_player);
+        } else {
+            // Ensure Field Bosses killed by environmental damage or `/kill` still resolve cleanly.
+            self.guildmark_rpg_on_non_player_boss_death(dead_entity);
         }
     }
 

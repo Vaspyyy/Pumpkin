@@ -105,6 +105,12 @@ impl JavaClient {
                             let Ok(hand) = pumpkin_util::Hand::from_packet_id(packet_hand) else {
                                 return;
                             };
+                            if event.action == ActionType::Interact
+                                && hand == pumpkin_util::Hand::Right
+                                && world.try_open_townsfolk_dialogue(player, entity_id.0)
+                            {
+                                return;
+                            }
                             let mut stack = player.inventory().get_stack_in_hand(hand);
                             let before = stack.clone();
                             let native_interaction =

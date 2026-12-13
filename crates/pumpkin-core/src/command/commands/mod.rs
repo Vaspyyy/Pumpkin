@@ -35,6 +35,7 @@ mod function;
 mod gamemode;
 mod gamerule;
 mod give;
+mod guildmark;
 mod help;
 mod item;
 mod kick;
@@ -176,6 +177,7 @@ pub fn default_dispatcher(
     spectate::register(&mut dispatcher, registry);
     setblock::register(&mut dispatcher, registry);
     give::register(&mut dispatcher, registry);
+    guildmark::register(&mut dispatcher, registry);
     item::register(&mut dispatcher, registry);
     enchant::register(&mut dispatcher, registry);
     effect::register(&mut dispatcher, registry);

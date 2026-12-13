@@ -1489,6 +1489,27 @@ impl JavaClient {
                 } else if channel_str == guildmark_protocol::CHANNEL_COMBAT {
                     let world = player.world();
                     world.handle_guildmark_combat_c2s(player, payload.data);
+                } else if channel_str == guildmark_protocol::CHANNEL_QUEST {
+                    let world = player.world();
+                    world.handle_guildmark_quest_c2s(player, payload.data);
+                } else if channel_str == guildmark_protocol::CHANNEL_WORLD_MAP {
+                    let world = player.world();
+                    world.handle_guildmark_world_map_c2s(player, payload.data);
+                } else if channel_str == guildmark_protocol::CHANNEL_DIALOGUE {
+                    let world = player.world();
+                    world.handle_guildmark_dialogue_c2s(player, payload.data);
+                } else if channel_str == guildmark_protocol::CHANNEL_SETTLEMENT {
+                    let world = player.world();
+                    world.handle_guildmark_settlement_c2s(player, payload.data);
+                } else if channel_str == guildmark_protocol::CHANNEL_STORY {
+                    let world = player.world();
+                    world.handle_guildmark_story_c2s(player, payload.data);
+                } else if channel_str == guildmark_protocol::CHANNEL_SEA {
+                    let world = player.world();
+                    world.handle_guildmark_sea_c2s(player, payload.data);
+                } else if channel_str == guildmark_protocol::CHANNEL_EMPIRE {
+                    let world = player.world();
+                    world.handle_guildmark_empire_c2s(player, payload.data);
                 } else if channel_str == guildmark_protocol::CHANNEL_HELLO {
                     if let Ok(client_hello) = guildmark_protocol::HelloPayload::decode(payload.data)
                         && client_hello.protocol_version != guildmark_protocol::PROTOCOL_VERSION

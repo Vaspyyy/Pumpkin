@@ -116,6 +116,12 @@ impl JavaClient {
             return Ok(());
         }
 
+        // Guildmark Fusion Slice D5: right-clicking a regular Campfire cooks a hearty campfire meal.
+        if matches!(hand, Hand::Right) && world.try_cook_guildmark_campfire(player, &position) {
+            player.swing_hand(hand, true);
+            return Ok(());
+        }
+
         let slot_index = if matches!(hand, Hand::Right) {
             inventory.get_selected_slot() as usize
         } else {
